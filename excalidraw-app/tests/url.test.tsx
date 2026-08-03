@@ -5,6 +5,23 @@ import {
   preventInvalidLinkOpen,
 } from "../data/url";
 
+const ENCODED_FILE_LINKS = [
+  "%09file:///etc/hosts",
+  "%0Afile:///etc/hosts",
+  "%0Dfile:///etc/hosts",
+  "%0D%0Afile:///etc/hosts",
+  "%00file:///etc/hosts",
+  "%1Bfile:///etc/hosts",
+  "%1B[31mfile:///etc/hosts",
+  "%1B[0mfile:///etc/hosts",
+  "file%1B[0m:///etc/hosts",
+  "%20file:///etc/hosts",
+  "%C2%A0file:///etc/hosts",
+  "%E2%80%8Bfile:///etc/hosts",
+  "%E2%80%89file:///etc/hosts",
+  "%E3%80%80file:///etc/hosts",
+];
+
 describe("external URL validation", () => {
   it.each([
     "https://example.com/scene",
@@ -14,6 +31,15 @@ describe("external URL validation", () => {
     "//example.com/scene",
   ])("allows web URL %s", (url) => {
     expect(getValidatedLink(url)).not.toBeNull();
+  });
+
+  it.each([
+    "https://example.com/scene%20name",
+    "https://example.com/%D1%81%D1%86%D0%B5%D0%BD%D0%B0",
+    "https://example.com/progress/100%25",
+    "/%D1%81%D1%86%D0%B5%D0%BD%D0%B0",
+  ])("allows safe percent-encoded web URL %s", (url) => {
+    expect(getValidatedLink(url)).toBe(url);
   });
 
   it.each([
@@ -30,6 +56,34 @@ describe("external URL validation", () => {
     "mailto:test@example.com",
     "http://[invalid",
   ])("blocks unsupported or malformed URL %s", (url) => {
+    expect(getValidatedLink(url)).toBeNull();
+  });
+
+  it.each(ENCODED_FILE_LINKS)(
+    "blocks encoded file URL canonicalization bypass %s",
+    (url) => {
+      const preventDefault = vi.fn();
+
+      expect(getValidatedLink(url)).toBeNull();
+      expect(getValidatedExternalSceneUrl(url)).toBeNull();
+      expect(preventInvalidLinkOpen(url, { preventDefault })).toBe(true);
+      expect(preventDefault).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["%2509file:///etc/hosts", "%25E2%2580%258Bfile:///etc/hosts"])(
+    "blocks repeatedly encoded file URL %s",
+    (url) => {
+      expect(getValidatedLink(url)).toBeNull();
+    },
+  );
+
+  it("fails closed when the URL exceeds the canonicalization limit", () => {
+    let url = "\tfile:///etc/hosts";
+    for (let pass = 0; pass < 6; pass++) {
+      url = encodeURIComponent(url);
+    }
+
     expect(getValidatedLink(url)).toBeNull();
   });
 

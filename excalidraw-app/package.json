@@ -71,6 +71,11 @@
       "require": "./dist/App.cjs",
       "import": "./dist/App.mjs"
     },
+    "./editor": {
+      "types": "./dist/excalidraw-app/editor.d.ts",
+      "require": "./dist/editor.cjs",
+      "import": "./dist/editor.mjs"
+    },
     "./style.css": {
       "require": "./dist/style.css",
       "default": "./dist/style.css"
@@ -86,6 +91,9 @@
       "dist/excalidraw-app/App.d.ts": [
         "dist/excalidraw-app/App.d.ts"
       ],
+      "editor": [
+        "dist/excalidraw-app/editor.d.ts"
+      ],
       "*": [
         "dist/*"
       ]
@@ -95,8 +103,8 @@
     "dist"
   ],
   "peerDependencies": {
-    "react": "19.1.0",
-    "react-dom": "19.1.0"
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
   },
   "dependencies": {
     "jotai": "2.11.0"

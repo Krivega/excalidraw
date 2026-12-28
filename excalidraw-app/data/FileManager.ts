@@ -89,6 +89,12 @@ export class FileManager {
     return file.version ?? 1;
   };
 
+  markSaved = (files: Iterable<BinaryFileData>) => {
+    for (const file of files) {
+      this.savedFiles.set(file.id, this.getFileVersion(file));
+    }
+  };
+
   saveFiles = async ({
     elements,
     files,
@@ -157,9 +163,7 @@ export class FileManager {
     try {
       const { loadedFiles, erroredFiles } = await this._getFiles(ids);
 
-      for (const file of loadedFiles) {
-        this.savedFiles.set(file.id, this.getFileVersion(file));
-      }
+      this.markSaved(loadedFiles);
       for (const [fileId] of erroredFiles) {
         this.erroredFiles_fetch.set(fileId, true);
       }

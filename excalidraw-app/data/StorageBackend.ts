@@ -12,6 +12,9 @@ export interface StorageBackend {
     portal: Portal;
     elements: readonly SyncableExcalidrawElement[];
     pendingUploads?: Promise<FileId[]>[];
+    signal?: AbortSignal;
+    /** HTTP publication checks the server scene after reading and again before PUT. */
+    guard?: (stored: readonly ExcalidrawElement[]) => void;
     appState: AppState;
     HTTP_STORAGE_BACKEND_URL: string;
     token?: string;
@@ -20,11 +23,13 @@ export interface StorageBackend {
     roomId: string;
     roomKey: string;
     socket: ISocketIO | null;
+    signal?: AbortSignal;
     HTTP_STORAGE_BACKEND_URL: string;
     token?: string;
   }) => Promise<readonly SyncableExcalidrawElement[] | null>;
   saveFilesToStorageBackend: (parameters: {
     prefix: string;
+    signal?: AbortSignal;
     files: {
       id: FileId;
       buffer: Uint8Array;

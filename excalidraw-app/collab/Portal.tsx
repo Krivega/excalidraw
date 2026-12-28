@@ -25,6 +25,7 @@ import type {
 
 import { WS_EVENTS, FILE_UPLOAD_TIMEOUT, WS_SUBTYPES } from "../app_constants";
 
+import { withRoomBackground } from "../data/roomBackground";
 import { isSyncableElement } from "../data/syncable";
 
 import { JoinAnswers } from "./joinAnswers";
@@ -360,7 +361,7 @@ class Portal {
     // sync out only the elements we think we need to to save bandwidth.
     // periodically we'll resync the whole thing to make sure no one diverges
     // due to a dropped message (server goes down etc).
-    const syncableElements = elements.reduce((acc, element) => {
+    const changed = elements.reduce((acc, element) => {
       if (
         (syncAll ||
           !this.broadcastedElementVersions.has(element.id) ||
@@ -372,6 +373,9 @@ class Portal {
       return acc;
     }, [] as SyncableExcalidrawElement[]);
 
+    const syncableElements = this.collab.props.HTTP_STORAGE_BACKEND_URL
+      ? withRoomBackground(changed, this.collab.excalidrawAPI.getAppState())
+      : changed;
     const socketId = this.socketId;
     const data: SocketUpdateDataSource[typeof updateType] = {
       type: updateType,

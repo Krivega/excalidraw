@@ -13,7 +13,7 @@ export default defineConfig({
     ...config.build,
     outDir: "dist",
     lib: {
-      entry: resolve("./App.tsx"),
+      entry: { App: resolve("./App.tsx"), editor: resolve("./editor.tsx") },
       name: "App",
       formats: ["es", "cjs"],
       fileName: (format, entryName) =>
@@ -42,14 +42,19 @@ export default defineConfig({
     dts({
       tsconfigPath: resolve("../tsconfig.json"),
       entryRoot: resolve(".."),
-      include: [resolve("App.tsx"), resolve("*.d.ts")],
+      include: [
+        resolve("App.tsx"),
+        resolve("editor.tsx"),
+        resolve("boardTypes.ts"),
+        resolve("*.d.ts"),
+      ],
       afterDiagnostic(diagnostics) {
         if (
           diagnostics.some(
             ({ category }) => category === DiagnosticCategory.Error,
           )
         ) {
-          throw new Error("Failed to generate public App declarations");
+          throw new Error("Failed to generate public library declarations");
         }
       },
     }),

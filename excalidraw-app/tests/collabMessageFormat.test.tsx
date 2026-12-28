@@ -14,6 +14,7 @@ import { vi } from "vitest";
 import { UserIdleState } from "@excalidraw/common";
 import { t } from "@excalidraw/excalidraw/i18n";
 import {
+  COLLAB_UPDATE_INTERVAL,
   SentElements,
   decodeMessages,
   encodeMessages,
@@ -434,6 +435,12 @@ describe("collaboration message formats", () => {
       await joinRoom();
       mocks.emitted.length = 0;
 
+      // Joining can consume the first scene send. This test sends the pointer
+      // directly, bypassing PointerBatcher, so start in the next send interval.
+      const now = performance.now.bind(performance);
+      vi.spyOn(performance, "now").mockImplementation(
+        () => now() + COLLAB_UPDATE_INTERVAL,
+      );
       sendPointer(5);
       const sent = await change([rectangle("mine")]);
 

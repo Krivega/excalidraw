@@ -160,8 +160,11 @@ import "./index.scss";
 import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanner";
 import { AppSidebar } from "./components/AppSidebar";
 
+import type { RoomImportAPI } from "./boardTypes";
 import type { CollabAPI } from "./collab/Collab";
 import type { PrimitiveAtom } from "jotai/vanilla";
+
+export type { BoardScene, RoomImportAPI } from "./boardTypes";
 
 export const appLangCodeAtom: PrimitiveAtom<string> & { init: string } =
   languageAtom;
@@ -238,6 +241,7 @@ type TProps = {
   langCode?: string;
   isCollaborating?: boolean;
   isLaserPointerButton?: boolean;
+  onRoomImport?: (room: RoomImportAPI) => void;
   BACKEND_V2_POST: string;
   BACKEND_V2_GET: string;
   HTTP_STORAGE_BACKEND_URL: string;
@@ -497,6 +501,7 @@ const ExcalidrawWrapper = ({
       resolvablePromise<ExcalidrawInitialDataState | null>();
   }
 
+  const containerRef = useRef<HTMLDivElement>(null);
   const debugCanvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -1117,6 +1122,7 @@ const ExcalidrawWrapper = ({
 
   return (
     <div
+      ref={containerRef}
       style={{ height: "100%" }}
       className={clsx("excalidraw-app", {
         "is-collaborating": isCollaborating,
@@ -1284,6 +1290,8 @@ const ExcalidrawWrapper = ({
         )}
         {excalidrawAPI && !isCollabDisabled && (
           <Collab
+            onRoomImport={embedded?.onRoomImport}
+            roomCSS={containerRef.current?.ownerDocument.defaultView?.CSS}
             excalidrawAPI={excalidrawAPI}
             username={username}
             wsServerUrl={wsServerUrl}

@@ -89,10 +89,14 @@ import {
 } from "../data/localStorage";
 import { resetBrowserStateVersions } from "../data/tabSync";
 
+import { roomBackground } from "../data/roomBackground";
 import { getSyncableElements } from "../data/syncable";
 
 import { collabErrorIndicatorAtom } from "./CollabError";
 import Portal from "./Portal";
+import { createRoomImport } from "./roomImport";
+
+import type { RoomImportAPI } from "../boardTypes";
 
 import type { ThrottledAction } from "./Portal";
 import type { SocketUpdateDataSource } from "../data";
@@ -141,6 +145,8 @@ export interface CollabAPI {
 }
 
 interface CollabProps {
+  onRoomImport?: (room: RoomImportAPI) => void;
+  roomCSS?: typeof CSS;
   username?: string;
   token?: string;
   HTTP_STORAGE_BACKEND_URL?: string;
@@ -158,6 +164,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   idleTimeoutId: number | null;
 
   private socketInitializationTimer?: number;
+  private closeRoomImport?: () => void;
   private resyncTimer?: number;
   private lastBroadcastedOrReceivedSceneVersion: number = -1;
   private collaborators = new Map<SocketId, Collaborator>();
@@ -525,6 +532,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     window.clearTimeout(this.socketInitializationTimer!);
     window.clearTimeout(this.resyncTimer!);
     this.lastBroadcastedOrReceivedSceneVersion = -1;
+    this.closeRoomImport?.();
+    this.closeRoomImport = undefined;
     this.portal.close();
     this.pendingUploads.clear();
     this.fileManager.reset();
@@ -760,9 +769,40 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       // A connection that comes back (after sleep, a network change...)
       // missed what the room did meanwhile, and scene updates from
       // collaborators only carry what changes from now on.
-      this.portal.socket.on("connect", () => {
+      const connection = this.portal.socket;
+      connection.on("disconnect", () => {
+        if (this.portal.socket === connection) {
+          this.closeRoomImport?.();
+          this.closeRoomImport = undefined;
+        }
+      });
+      connection.on("connect", () => {
+        if (this.portal.socket !== connection) {
+          return;
+        }
+        const ready = this.portal.socketInitialized
+          ? this.resyncFromStorage()
+          : scenePromise.then((scene) => !!scene);
+        if (this.props.onRoomImport && this.props.HTTP_STORAGE_BACKEND_URL) {
+          this.closeRoomImport?.();
+          const { surface, close } = createRoomImport({
+            api: this.excalidrawAPI,
+            portal: this.portal,
+            storage: this.storage,
+            settings: this.storageOptions,
+            fileManager: this.fileManager,
+            css: this.props.roomCSS,
+            ready,
+            apply: (remote) => {
+              const merged = this._reconcileElements(remote);
+              this.handleRemoteSceneUpdate(merged);
+              return merged;
+            },
+          });
+          this.closeRoomImport = close;
+          this.props.onRoomImport(surface);
+        }
         if (this.portal.socketInitialized) {
-          this.resyncFromStorage();
           // Collaborators save in batches, so storage can be one save
           // interval behind what they did just before this client came
           // back: read it again once those saves have landed.
@@ -830,6 +870,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
             this.handleRemoteSceneUpdate(reconciledElements);
             // noop if already resolved via init from firebase
             scenePromise.resolve({
+              appState: this.getRoomBackground(reconciledElements),
               elements: reconciledElements,
               scrollToContent: true,
             });
@@ -1078,12 +1119,21 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           roomKey: roomLinkData.roomKey,
           socket,
         });
+        if (
+          !elements &&
+          this.props.HTTP_STORAGE_BACKEND_URL &&
+          this.portal.socket === socket
+        ) {
+          // A missing HTTP room is empty. A failed request must stay unavailable.
+          return { elements: [] };
+        }
         if (elements && this.portal.socket === socket) {
           this.setLastBroadcastedOrReceivedSceneVersion(
             getSceneVersion(elements),
           );
 
           return {
+            appState: this.getRoomBackground(elements),
             elements,
             scrollToContent: true,
           };
@@ -1110,9 +1160,10 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private resyncFromStorage = async () => {
     const { roomId, roomKey, socket } = this.portal;
     if (!roomId || !roomKey || !socket) {
-      return;
+      return false;
     }
 
+    const connectionId = socket.id;
     try {
       const elements = await this.storage.loadFromStorageBackend({
         ...this.storageOptions,
@@ -1121,8 +1172,11 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         socket,
       });
       // the room may have been left while loading
-      if (!elements || this.portal.socket !== socket) {
-        return;
+      if (this.portal.socket !== socket || socket.id !== connectionId) {
+        return false;
+      }
+      if (!elements) {
+        return true;
       }
       this.handleRemoteSceneUpdate(
         this._reconcileElements(
@@ -1131,10 +1185,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       );
       // what changed here while disconnected isn't in storage yet
       this.queueSaveToFirebase();
+      return true;
     } catch (error: any) {
       // not fatal: the next save, or the next full scene update from a
       // collaborator, brings this client up to date
       console.error(error);
+      return false;
     }
   };
 
@@ -1233,12 +1289,18 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     });
   }, LOAD_IMAGES_TIMEOUT);
 
+  private getRoomBackground = (elements: readonly ExcalidrawElement[]) =>
+    this.props.HTTP_STORAGE_BACKEND_URL
+      ? roomBackground(elements, this.props.roomCSS)
+      : undefined;
+
   private handleRemoteSceneUpdate = (
     elements: ReconciledExcalidrawElement[],
     { animateTransforms }: Pick<SceneUpdate, "animateTransforms"> = {},
   ) => {
     this.excalidrawAPI.updateScene({
       elements,
+      appState: this.getRoomBackground(elements),
       captureUpdate: CaptureUpdateAction.NEVER,
       animateTransforms,
     });

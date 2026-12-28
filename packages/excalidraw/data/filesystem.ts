@@ -1,18 +1,19 @@
-import type { FileSystemHandle } from "browser-fs-access";
 import {
   fileOpen as _fileOpen,
   fileSave as _fileSave,
   supported as nativeFileSystemSupported,
 } from "browser-fs-access";
-import { EVENT, MIME_TYPES } from "../constants";
+
+import { MIME_TYPES } from "@excalidraw/common";
+
 import { AbortError } from "../errors";
-import { debounce } from "../utils";
+import { t } from "../i18n";
+
+import { normalizeFile } from "./blob";
 
 type FILE_EXTENSION = Exclude<keyof typeof MIME_TYPES, "binary">;
 
-const INPUT_CHANGE_INTERVAL_MS = 500;
-
-export const fileOpen = <M extends boolean | undefined = false>(opts: {
+export const fileOpen = async <M extends boolean | undefined = false>(opts: {
   extensions?: FILE_EXTENSION[];
   description: string;
   multiple?: M;
@@ -33,70 +34,126 @@ export const fileOpen = <M extends boolean | undefined = false>(opts: {
     return acc.concat(`.${ext}`);
   }, [] as string[]);
 
-  return _fileOpen({
+  const files = await _fileOpen({
     description: opts.description,
     extensions,
     mimeTypes,
     multiple: opts.multiple ?? false,
-    legacySetup: (resolve, reject, input) => {
-      const scheduleRejection = debounce(reject, INPUT_CHANGE_INTERVAL_MS);
-      const focusHandler = () => {
-        checkForFile();
-        document.addEventListener(EVENT.KEYUP, scheduleRejection);
-        document.addEventListener(EVENT.POINTER_UP, scheduleRejection);
-        scheduleRejection();
-      };
-      const checkForFile = () => {
-        // this hack might not work when expecting multiple files
-        if (input.files?.length) {
-          const ret = opts.multiple ? [...input.files] : input.files[0];
-          resolve(ret as RetType);
-        }
-      };
-      requestAnimationFrame(() => {
-        window.addEventListener(EVENT.FOCUS, focusHandler);
-      });
-      const interval = window.setInterval(() => {
-        checkForFile();
-      }, INPUT_CHANGE_INTERVAL_MS);
-      return (rejectPromise) => {
-        clearInterval(interval);
-        scheduleRejection.cancel();
-        window.removeEventListener(EVENT.FOCUS, focusHandler);
-        document.removeEventListener(EVENT.KEYUP, scheduleRejection);
-        document.removeEventListener(EVENT.POINTER_UP, scheduleRejection);
-        if (rejectPromise) {
-          // so that something is shown in console if we need to debug this
-          console.warn("Opening the file was canceled (legacy-fs).");
-          rejectPromise(new AbortError());
-        }
-      };
-    },
-  }) as Promise<RetType>;
+  });
+
+  if (Array.isArray(files)) {
+    return (await Promise.all(
+      files.map((file) => normalizeFile(file)),
+    )) as RetType;
+  }
+  return (await normalizeFile(files)) as RetType;
 };
 
-export const fileSave = (
-  blob: Blob | Promise<Blob>,
-  opts: {
-    /** supply without the extension */
-    name: string;
-    /** file extension */
-    extension: FILE_EXTENSION;
-    description: string;
-    /** existing FileSystemHandle */
-    fileHandle?: FileSystemHandle | null;
-  },
-) => {
+type FileSaveOptions = {
+  /** supply without the extension */
+  name: string;
+  /** file extension */
+  extension: FILE_EXTENSION;
+  mimeTypes?: string[];
+  description: string;
+  /** existing FileSystemFileHandle */
+  fileHandle?: FileSystemFileHandle | null;
+};
+
+export const fileSave = (blob: Blob | Promise<Blob>, opts: FileSaveOptions) => {
   return _fileSave(
     blob,
     {
       fileName: `${opts.name}.${opts.extension}`,
       description: opts.description,
       extensions: [`.${opts.extension}`],
+      mimeTypes: opts.mimeTypes,
     },
     opts.fileHandle,
+    false,
   );
 };
 
-export type { FileSystemHandle };
+export type StoppableSave = {
+  ownerWindow: Window;
+  signal: AbortSignal;
+  /** Null when the browser downloads the file instead of asking where. */
+  onFileSelected: (fileName: string | null) => void;
+  /** Encoding is done. Await the user's decision if they've pressed stop. */
+  onCommit: () => Promise<void>;
+};
+
+type SaveFilePicker = (options: {
+  suggestedName: string;
+  types: { description: string; accept: Record<string, string[]> }[];
+}) => Promise<FileSystemFileHandle & { remove?: () => Promise<void> }>;
+
+/**
+ * Asks for the destination first, so that a dismissed picker never starts
+ * encoding. Chromium empties an existing file before returning its handle.
+ */
+export const stoppableFileSave = async (
+  encode: () => Promise<Blob>,
+  opts: FileSaveOptions,
+  { ownerWindow, signal, onFileSelected, onCommit }: StoppableSave,
+) => {
+  const encodeAndConfirm = async () => {
+    const blob = await encode();
+    await onCommit();
+    if (signal.aborted) {
+      throw new AbortError();
+    }
+    return blob;
+  };
+  // Ctrl+S already has a destination. Don't touch it until encoding succeeds,
+  // and never run picker cleanup on an existing handle.
+  if (opts.fileHandle) {
+    onFileSelected(opts.fileHandle.name);
+    return fileSave(await encodeAndConfirm(), opts);
+  }
+  const win = ownerWindow as Window & { showSaveFilePicker?: SaveFilePicker };
+  if (!nativeFileSystemSupported || !win.showSaveFilePicker) {
+    onFileSelected(null);
+    return fileSave(await encodeAndConfirm(), opts);
+  }
+  const handle = await win.showSaveFilePicker({
+    suggestedName: `${opts.name}.${opts.extension}`,
+    types: [
+      {
+        description: opts.description,
+        accept: Object.fromEntries(
+          (opts.mimeTypes || []).map((type) => [type, [`.${opts.extension}`]]),
+        ),
+      },
+    ],
+  });
+  onFileSelected(handle.name);
+  const picked = await handle.getFile().catch(() => null);
+  try {
+    const blob = await encodeAndConfirm();
+    const stream = await handle.createWritable();
+    try {
+      await stream.write(blob);
+      // The picker emptied the file, so any contents are newer than ours
+      // (e.g. Ctrl+S during a background export). Closing replaces them.
+      const file = await handle.getFile().catch(() => null);
+      if (file?.size) {
+        throw new Error(t("errors.exportFileChanged"));
+      }
+      await stream.close();
+    } catch (error) {
+      await stream.abort().catch(() => {});
+      throw error;
+    }
+    return handle;
+  } catch (error) {
+    // Don't leave the emptied file behind, unless something else touched it.
+    const file = await handle.getFile().catch(() => null);
+    if (file?.size === 0 && file.lastModified === picked?.lastModified) {
+      await handle.remove?.().catch(() => {});
+    }
+    throw error;
+  }
+};
+
 export { nativeFileSystemSupported };

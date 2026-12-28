@@ -1,7 +1,9 @@
 import clsx from "clsx";
+
 import { useTunnels } from "../../context/tunnels";
-import "./FooterCenter.scss";
 import { useUIAppState } from "../../context/ui-appState";
+
+import "./FooterCenter.scss";
 
 const FooterCenter = ({ children }: { children?: React.ReactNode }) => {
   const { FooterCenterTunnel } = useTunnels();
@@ -10,8 +12,7 @@ const FooterCenter = ({ children }: { children?: React.ReactNode }) => {
     <FooterCenterTunnel.In>
       <div
         className={clsx("footer-center zen-mode-transition", {
-          "layer-ui__wrapper__footer-left--transition-bottom":
-            appState.zenModeEnabled,
+          "transition-bottom": appState.zenModeEnabled,
         })}
       >
         {children}

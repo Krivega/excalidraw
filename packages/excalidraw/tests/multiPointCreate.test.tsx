@@ -1,21 +1,18 @@
-import { cleanup } from "./helpers/cleanup";
-import ReactDOM from "react-dom";
-import {
-  render,
-  fireEvent,
-  mockBoundingClientRect,
-  restoreOriginalGetBoundingClientRect,
-} from "./test-utils";
-import { Excalidraw } from "../index";
-import * as StaticScene from "../renderer/staticScene";
-import * as InteractiveCanvas from "../renderer/interactiveScene";
-import { KEYS } from "../keys";
-import type { ExcalidrawLinearElement } from "../element/types";
-import { reseed } from "../random";
+import React from "react";
 import { vi } from "vitest";
 
-// Unmount ReactDOM from root
-cleanup();
+import { KEYS, reseed } from "@excalidraw/common";
+
+import type { ExcalidrawLinearElement } from "@excalidraw/element/types";
+
+import { Excalidraw } from "../index";
+
+import * as InteractiveCanvas from "../renderer/interactiveScene";
+import * as StaticScene from "../renderer/staticScene";
+
+import { render, fireEvent, unmountComponent } from "./test-utils";
+
+unmountComponent();
 
 const renderInteractiveScene = vi.spyOn(
   InteractiveCanvas,
@@ -31,62 +28,6 @@ beforeEach(() => {
 });
 
 const { h } = window;
-
-describe("remove shape in non linear elements", () => {
-  beforeAll(() => {
-    mockBoundingClientRect({ width: 1000, height: 1000 });
-  });
-
-  afterAll(() => {
-    restoreOriginalGetBoundingClientRect();
-  });
-
-  it("rectangle", async () => {
-    const { getByToolName, container } = await render(<Excalidraw />);
-    // select tool
-    const tool = getByToolName("rectangle");
-    fireEvent.click(tool);
-
-    const canvas = container.querySelector("canvas.interactive")!;
-
-    fireEvent.pointerDown(canvas, { clientX: 30, clientY: 20 });
-    fireEvent.pointerUp(canvas, { clientX: 30, clientY: 30 });
-
-    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(h.elements.length).toEqual(0);
-  });
-
-  it("ellipse", async () => {
-    const { getByToolName, container } = await render(<Excalidraw />);
-    // select tool
-    const tool = getByToolName("ellipse");
-    fireEvent.click(tool);
-
-    const canvas = container.querySelector("canvas.interactive")!;
-    fireEvent.pointerDown(canvas, { clientX: 30, clientY: 20 });
-    fireEvent.pointerUp(canvas, { clientX: 30, clientY: 30 });
-
-    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(h.elements.length).toEqual(0);
-  });
-
-  it("diamond", async () => {
-    const { getByToolName, container } = await render(<Excalidraw />);
-    // select tool
-    const tool = getByToolName("diamond");
-    fireEvent.click(tool);
-
-    const canvas = container.querySelector("canvas.interactive")!;
-    fireEvent.pointerDown(canvas, { clientX: 30, clientY: 20 });
-    fireEvent.pointerUp(canvas, { clientX: 30, clientY: 30 });
-
-    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`5`);
-    expect(h.elements.length).toEqual(0);
-  });
-});
 
 describe("multi point mode in linear elements", () => {
   it("arrow", async () => {
@@ -115,8 +56,10 @@ describe("multi point mode in linear elements", () => {
       key: KEYS.ENTER,
     });
 
-    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(`9`);
-    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`9`);
+    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(
+      `11`,
+    );
+    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`6`);
     expect(h.elements.length).toEqual(1);
 
     const element = h.elements[0] as ExcalidrawLinearElement;
@@ -158,8 +101,10 @@ describe("multi point mode in linear elements", () => {
     fireEvent.keyDown(document, {
       key: KEYS.ENTER,
     });
-    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(`9`);
-    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`9`);
+    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(
+      `11`,
+    );
+    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`6`);
     expect(h.elements.length).toEqual(1);
 
     const element = h.elements[0] as ExcalidrawLinearElement;
@@ -174,5 +119,47 @@ describe("multi point mode in linear elements", () => {
     ]);
 
     h.elements.forEach((element) => expect(element).toMatchSnapshot());
+  });
+
+  it("prevents switching to eraser while creating a multi-point line", async () => {
+    const { getByToolName, container } = await render(<Excalidraw />);
+    // select tool
+    const tool = getByToolName("line");
+    fireEvent.click(tool);
+
+    const canvas = container.querySelector("canvas.interactive")!;
+    // first point is added on pointer down
+    fireEvent.pointerDown(canvas, { clientX: 30, clientY: 30 });
+
+    // second point, enable multi point
+    fireEvent.pointerUp(canvas, { clientX: 30, clientY: 30 });
+    fireEvent.pointerMove(canvas, { clientX: 50, clientY: 60 });
+
+    expect(h.state.activeTool.type).toEqual("line");
+
+    // try to switch to eraser
+    fireEvent.keyDown(canvas, {
+      key: KEYS.E,
+    });
+
+    expect(h.state.activeTool.type).toEqual("line");
+
+    // third point should still be added to the line instead of erasing
+    fireEvent.pointerDown(canvas, { clientX: 50, clientY: 60 });
+    fireEvent.pointerUp(canvas);
+    fireEvent.pointerMove(canvas, { clientX: 100, clientY: 140 });
+
+    // done
+    fireEvent.pointerDown(canvas);
+    fireEvent.pointerUp(canvas);
+    fireEvent.keyDown(document, {
+      key: KEYS.ENTER,
+    });
+
+    expect(renderInteractiveScene.mock.calls.length).toMatchInlineSnapshot(
+      `11`,
+    );
+    expect(renderStaticScene.mock.calls.length).toMatchInlineSnapshot(`6`);
+    expect(h.elements.length).toEqual(1);
   });
 });

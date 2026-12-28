@@ -1,40 +1,46 @@
-/* eslint-disable no-console */
 // Inspired and partly copied from https://gitlab.com/kiliandeca/excalidraw-fork
 // MIT, Kilian Decaderincourt
 
-import type { Socket as ISocketIO } from "socket.io-client";
-import type { SyncableExcalidrawElement } from ".";
-import { getSyncableElements } from ".";
-import { MIME_TYPES } from "../../packages/excalidraw/constants";
-import { decompressData } from "../../packages/excalidraw/data/encode";
+import { MIME_TYPES, toBrandedType } from "@excalidraw/common";
+import { decompressData } from "@excalidraw/excalidraw/data/encode";
 import {
   decryptData,
   encryptData,
   IV_LENGTH_BYTES,
-} from "../../packages/excalidraw/data/encryption";
-import type { RemoteExcalidrawElement } from "../../packages/excalidraw/data/reconcile";
-import { reconcileElements } from "../../packages/excalidraw/data/reconcile";
-import { restoreElements } from "../../packages/excalidraw/data/restore";
-import { getSceneVersion } from "../../packages/excalidraw/element";
-import type {
-  ExcalidrawElement,
-  FileId,
-} from "../../packages/excalidraw/element/types";
+} from "@excalidraw/excalidraw/data/encryption";
+
+import { reconcileElements } from "@excalidraw/excalidraw/data/reconcile";
+import { restoreElements } from "@excalidraw/excalidraw/data/restore";
+import {
+  getSceneVersion,
+  hashElementsVersion,
+  isInitializedImageElement,
+  newElementWith,
+} from "@excalidraw/element";
+
+import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
+import type { ExcalidrawElement, FileId } from "@excalidraw/element/types";
 import type {
   AppState,
   BinaryFileData,
   BinaryFileMetadata,
   DataURL,
-} from "../../packages/excalidraw/types";
-import type Portal from "../collab/Portal";
+} from "@excalidraw/excalidraw/types";
+
+import { getSyncableElements } from "./syncable";
+
 import getHeaders from "./getHeaders";
+
+import type Portal from "../collab/Portal";
+
+import type { SyncableExcalidrawElement } from "./syncable";
+import type { Socket as ISocketIO } from "socket.io-client";
 import type { StoredScene } from "./StorageBackend";
 
 const SCENE_VERSION_LENGTH_BYTES = 4;
 
-// There is a lot of intentional duplication with the firebase file
-// to prevent modifying upstream files and ease futur maintenance of this fork
-
+// Keep the wire format's version sum, but use the editor's version hash for
+// the local cache: two edits can have the same version sum.
 const httpStorageSceneVersionCache = new WeakMap<ISocketIO, number>();
 
 export const isSavedToHttpStorage = (
@@ -42,7 +48,7 @@ export const isSavedToHttpStorage = (
   elements: readonly ExcalidrawElement[],
 ): boolean => {
   if (portal.socket && portal.roomId && portal.roomKey) {
-    const sceneVersion = getSceneVersion(elements);
+    const sceneVersion = hashElementsVersion(elements);
     const sceneVersionCache = httpStorageSceneVersionCache.get(portal.socket);
     return sceneVersionCache === sceneVersion;
   }
@@ -51,92 +57,113 @@ export const isSavedToHttpStorage = (
   return true;
 };
 
+// A final save on unmount can follow a batched save which is still in flight.
+// A room's GET/PUT pairs must finish in order, even across a rapid remount.
+const pendingSaves = new Map<string, Promise<void>>();
+
 export const saveToHttpStorage = async ({
   portal,
+  pendingUploads,
   appState,
   elements,
   HTTP_STORAGE_BACKEND_URL,
   token,
 }: {
   portal: Portal;
+  pendingUploads?: Promise<FileId[]>[];
   appState: AppState;
   elements: readonly SyncableExcalidrawElement[];
   HTTP_STORAGE_BACKEND_URL: string;
   token?: string;
-}): Promise<SyncableExcalidrawElement[] | null> => {
+}): Promise<RemoteExcalidrawElement[] | null> => {
   const { roomId, roomKey, socket } = portal;
-  const syncableElements = getSyncableElements(restoreElements(elements, null));
+  if (!roomId || !roomKey || !socket) {
+    return null;
+  }
 
-  const sceneVersion = getSceneVersion(elements);
-  const sceneVersionSyncable = getSceneVersion(syncableElements);
-  const isSaved = isSavedToHttpStorage(portal, elements);
+  const url = `${HTTP_STORAGE_BACKEND_URL}/rooms/${roomId}`;
+  const previous = pendingSaves.get(url);
   if (
-    // if no room exists, consider the room saved because there's nothing we can
-    // do at this point
-    !roomId ||
-    !roomKey ||
-    !socket ||
-    isSaved
+    !previous &&
+    !pendingUploads?.length &&
+    isSavedToHttpStorage(portal, elements)
   ) {
     return null;
   }
 
-  const headers = getHeaders({ token });
-  const getResponse = await fetch(
-    `${HTTP_STORAGE_BACKEND_URL}/rooms/${roomId}`,
-    { headers },
-  );
-  if (!getResponse.ok && getResponse.status !== 404) {
-    return null;
-  }
-  if (getResponse.status === 404) {
-    const result: boolean = await saveElementsToBackend({
+  // Capture the room before any await. The portal may have closed by then.
+  const save = async () => {
+    if (previous) {
+      await previous;
+    }
+    const headers = getHeaders({ token });
+    const getResponse = await fetch(url, { headers });
+    if (!getResponse.ok && getResponse.status !== 404) {
+      throw new Error(`Failed to read room (${getResponse.status})`);
+    }
+
+    let storedElements = elements;
+    if (getResponse.ok) {
+      const remoteElements = await getElementsFromBuffer(
+        await getResponse.arrayBuffer(),
+        roomKey,
+      );
+      // Equal version sums can still represent different edits after a reconnect.
+      // Reconcile by element just as the Firebase backend does.
+      const restored = getSyncableElements(
+        restoreElements(remoteElements, null),
+      );
+      storedElements = getSyncableElements(
+        reconcileElements(
+          elements,
+          toBrandedType<RemoteExcalidrawElement[]>(restored),
+          appState,
+        ),
+      );
+    }
+
+    // When the editor closes there is no subsequent scene update that can
+    // mark uploaded images as saved. Persist only confirmed uploads as such.
+    if (pendingUploads?.length) {
+      const uploaded = new Set((await Promise.all(pendingUploads)).flat());
+      storedElements = storedElements.map((element) =>
+        isInitializedImageElement(element) &&
+        element.status === "pending" &&
+        uploaded.has(element.fileId)
+          ? newElementWith(element, { status: "saved" })
+          : element,
+      );
+    }
+    const sceneVersion = getSceneVersion(storedElements);
+    await saveElementsToBackend({
       roomKey,
       roomId,
-      elements: [...elements],
+      elements: storedElements,
       sceneVersion,
       HTTP_STORAGE_BACKEND_URL,
       token,
     });
-    if (result) {
-      return [];
+    httpStorageSceneVersionCache.set(
+      socket,
+      hashElementsVersion(storedElements),
+    );
+    return toBrandedType<RemoteExcalidrawElement[]>([...storedElements]);
+  };
+
+  const result = save();
+  // Report errors to the original caller without blocking subsequent saves.
+  const settled = result.then(
+    () => {},
+    () => {},
+  );
+  pendingSaves.set(url, settled);
+  try {
+    return await result;
+  } finally {
+    if (pendingSaves.get(url) === settled) {
+      pendingSaves.delete(url);
     }
-    return null;
   }
-  // If room already exist, we compare scene versions to check
-  // if we're up to date before saving our scene
-  const buffer = await getResponse.arrayBuffer();
-
-  const existingElements = await getElementsFromBuffer(buffer, roomKey);
-
-  const elementsFromRequest = getSyncableElements(
-    restoreElements(existingElements, null),
-  );
-  const sceneVersionFromRequest = getSceneVersion(elementsFromRequest);
-  if (sceneVersionFromRequest >= sceneVersion) {
-    return null;
-  }
-
-  const reconciledElements = getSyncableElements(
-    reconcileElements(elements, existingElements, appState),
-  );
-
-  // const reconciledElements = elementsFromRequest
-  const result: boolean = await saveElementsToBackend({
-    roomKey,
-    roomId,
-    elements: reconciledElements,
-    sceneVersion,
-    HTTP_STORAGE_BACKEND_URL,
-    token,
-  });
-  if (result) {
-    httpStorageSceneVersionCache.set(socket, sceneVersion);
-
-    return reconciledElements;
-  }
-
-  return null;
 };
 
 export const loadFromHttpStorage = async ({
@@ -152,19 +179,25 @@ export const loadFromHttpStorage = async ({
   HTTP_STORAGE_BACKEND_URL: string;
   token?: string;
 }): Promise<readonly SyncableExcalidrawElement[] | null> => {
+  const url = `${HTTP_STORAGE_BACKEND_URL}/rooms/${roomId}`;
+  await pendingSaves.get(url);
   const headers = getHeaders({ token });
-  const getResponse = await fetch(
-    `${HTTP_STORAGE_BACKEND_URL}/rooms/${roomId}`,
-    { headers },
-  );
+  const getResponse = await fetch(url, { headers });
+  if (getResponse.status === 404) {
+    return null;
+  }
+  if (!getResponse.ok) {
+    throw new Error(`Failed to read room (${getResponse.status})`);
+  }
   const buffer = await getResponse.arrayBuffer();
   const elementsFromBuffer = await getElementsFromBuffer(buffer, roomKey);
   const elements = getSyncableElements(
-    restoreElements(elementsFromBuffer, null),
+    restoreElements(elementsFromBuffer, null, {
+      deleteInvisibleElements: true,
+    }),
   );
-  const sceneVersion = getSceneVersion(elements);
   if (socket) {
-    httpStorageSceneVersionCache.set(socket, sceneVersion);
+    httpStorageSceneVersionCache.set(socket, hashElementsVersion(elements));
   }
 
   return elements;
@@ -202,23 +235,28 @@ export const saveFilesToHttpStorage = async ({
   HTTP_STORAGE_BACKEND_URL: string;
   token?: string;
 }) => {
-  const erroredFiles = new Map<FileId, true>();
-  const savedFiles = new Map<FileId, true>();
+  const erroredFiles: FileId[] = [];
+  const savedFiles: FileId[] = [];
 
   await Promise.all(
     files.map(async ({ id, buffer }) => {
       try {
-        const payloadBlob = new Blob([buffer]);
-        const payload = await new Response(payloadBlob).arrayBuffer();
         const headers = getHeaders({ token });
-        await fetch(`${HTTP_STORAGE_BACKEND_URL}/files/${id}`, {
-          method: "PUT",
-          body: payload,
-          headers,
-        });
-        savedFiles.set(id, true);
-      } catch (error: any) {
-        erroredFiles.set(id, true);
+        const response = await fetch(
+          `${HTTP_STORAGE_BACKEND_URL}/files/${id}`,
+          {
+            method: "PUT",
+            body: buffer.slice(),
+            headers,
+          },
+        );
+        if (response.ok) {
+          savedFiles.push(id);
+        } else {
+          erroredFiles.push(id);
+        }
+      } catch {
+        erroredFiles.push(id);
       }
     }),
   );
@@ -240,7 +278,6 @@ export const loadFilesFromHttpStorage = async ({
   const loadedFiles: BinaryFileData[] = [];
   const erroredFiles = new Map<FileId, true>();
 
-  //////////////
   await Promise.all(
     [...new Set(filesIds)].map(async (id) => {
       try {
@@ -266,6 +303,7 @@ export const loadFilesFromHttpStorage = async ({
             id,
             dataURL,
             created: metadata?.created || Date.now(),
+            lastRetrieved: metadata?.created || Date.now(),
           });
         } else {
           erroredFiles.set(id, true);
@@ -276,7 +314,6 @@ export const loadFilesFromHttpStorage = async ({
       }
     }),
   );
-  //////
 
   return { loadedFiles, erroredFiles };
 };
@@ -291,7 +328,7 @@ const saveElementsToBackend = async ({
 }: {
   roomKey: string;
   roomId: string;
-  elements: SyncableExcalidrawElement[];
+  elements: readonly SyncableExcalidrawElement[];
   sceneVersion: number;
   HTTP_STORAGE_BACKEND_URL: string;
   token?: string;
@@ -299,24 +336,28 @@ const saveElementsToBackend = async ({
   const { ciphertext, iv } = await encryptElements(roomKey, elements);
 
   // Concatenate Scene Version, IV with encrypted data (IV does not have to be secret).
-  const numberBuffer = new ArrayBuffer(4);
-  const numberView = new DataView(numberBuffer);
-  numberView.setUint32(0, sceneVersion, false);
-  const sceneVersionBuffer = numberView.buffer;
-  const payloadBlob = await new Response(
-    new Blob([sceneVersionBuffer, iv.buffer as ArrayBuffer, ciphertext]),
-  ).arrayBuffer();
+  const payload = new Uint8Array(
+    SCENE_VERSION_LENGTH_BYTES + iv.byteLength + ciphertext.byteLength,
+  );
+  new DataView(payload.buffer).setUint32(0, sceneVersion, false);
+  payload.set(iv, SCENE_VERSION_LENGTH_BYTES);
+  payload.set(
+    new Uint8Array(ciphertext),
+    SCENE_VERSION_LENGTH_BYTES + iv.byteLength,
+  );
   const headers = getHeaders({ token });
   const putResponse = await fetch(
     `${HTTP_STORAGE_BACKEND_URL}/rooms/${roomId}`,
     {
       method: "PUT",
       headers,
-      body: payloadBlob,
+      body: payload.buffer,
     },
   );
 
-  return putResponse.ok;
+  if (!putResponse.ok) {
+    throw new Error(`Failed to save room (${putResponse.status})`);
+  }
 };
 
 const parseSceneVersionFromRequest = (buffer: ArrayBuffer) => {

@@ -1,9 +1,11 @@
-import decodePng from "png-chunks-extract";
+import CRC32 from "crc-32";
 import tEXt from "png-chunk-text";
-import encodePng from "png-chunks-encode";
-import { stringToBase64, encode, decode, base64ToString } from "./encode";
-import { EXPORT_DATA_TYPES, MIME_TYPES } from "../constants";
-import { blobToArrayBuffer } from "./blob";
+import decodePng from "png-chunks-extract";
+
+import { EXPORT_DATA_TYPES, MIME_TYPES } from "@excalidraw/common";
+
+import { blobToArrayBuffer } from "./arrayBuffer";
+import { encode, decode } from "./encode";
 
 // -----------------------------------------------------------------------------
 // PNG
@@ -20,6 +22,39 @@ export const getTEXtChunk = async (
   return null;
 };
 
+// Frame one chunk at a time. png-chunks-encode assembles the entire file
+// and converts each chunk to a JS number array to compute its CRC.
+export const encodePngChunk = (
+  name: "IHDR" | "IDAT" | "IEND" | "tEXt",
+  data: Uint8Array,
+) => {
+  const chunk = new Uint8Array(data.length + 12);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) {
+    chunk[4 + i] = name.charCodeAt(i);
+  }
+  chunk.set(data, 8);
+  // The checksum covers the chunk type and data, excluding the length.
+  view.setUint32(8 + data.length, CRC32.buf(chunk.subarray(4, -4)));
+  return chunk;
+};
+
+export const pngHeader = (width: number, height: number, channels: 3 | 4) => {
+  const header = new Uint8Array(13);
+  const view = new DataView(header.buffer);
+  view.setUint32(0, width);
+  view.setUint32(4, height);
+  header[8] = 8; // bits per channel
+  header[9] = channels === 3 ? 2 : 6; // RGB or RGBA, non-interlaced
+  return [
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    encodePngChunk("IHDR", header),
+  ];
+};
+
+export const pngEnd = encodePngChunk("IEND", new Uint8Array());
+
 export const encodePngMetadata = async ({
   blob,
   metadata,
@@ -27,21 +62,32 @@ export const encodePngMetadata = async ({
   blob: Blob;
   metadata: string;
 }) => {
-  const chunks = decodePng(new Uint8Array(await blobToArrayBuffer(blob)));
-
+  // Both encoders end with a 12-byte IEND. Check just that chunk so a
+  // truncated blob can't silently turn into a corrupt scene file.
+  const end = new Uint8Array(
+    await blobToArrayBuffer(blob.slice(-pngEnd.length)),
+  );
+  if (!pngEnd.every((byte, i) => byte === end[i])) {
+    throw new Error("Missing PNG end chunk");
+  }
   const metadataChunk = tEXt.encode(
     MIME_TYPES.excalidraw,
     JSON.stringify(
-      await encode({
+      encode({
         text: metadata,
         compress: true,
       }),
     ),
   );
-  // insert metadata before last chunk (iEND)
-  chunks.splice(-1, 0, metadataChunk);
-
-  return new Blob([encodePng(chunks)], { type: MIME_TYPES.png });
+  // Splice in metadata without decoding and copying the compressed image.
+  return new Blob(
+    [
+      blob.slice(0, -pngEnd.length),
+      encodePngChunk(metadataChunk.name, metadataChunk.data),
+      pngEnd,
+    ],
+    { type: MIME_TYPES.png },
+  );
 };
 
 export const decodePngMetadata = async (blob: Blob) => {
@@ -59,60 +105,7 @@ export const decodePngMetadata = async (blob: Blob) => {
         }
         throw new Error("FAILED");
       }
-      return await decode(encodedData);
-    } catch (error: any) {
-      console.error(error);
-      throw new Error("FAILED");
-    }
-  }
-  throw new Error("INVALID");
-};
-
-// -----------------------------------------------------------------------------
-// SVG
-// -----------------------------------------------------------------------------
-
-export const encodeSvgMetadata = async ({ text }: { text: string }) => {
-  const base64 = await stringToBase64(
-    JSON.stringify(await encode({ text })),
-    true /* is already byte string */,
-  );
-
-  let metadata = "";
-  metadata += `<!-- payload-type:${MIME_TYPES.excalidraw} -->`;
-  metadata += `<!-- payload-version:2 -->`;
-  metadata += "<!-- payload-start -->";
-  metadata += base64;
-  metadata += "<!-- payload-end -->";
-  return metadata;
-};
-
-export const decodeSvgMetadata = async ({ svg }: { svg: string }) => {
-  if (svg.includes(`payload-type:${MIME_TYPES.excalidraw}`)) {
-    const match = svg.match(
-      /<!-- payload-start -->\s*(.+?)\s*<!-- payload-end -->/,
-    );
-    if (!match) {
-      throw new Error("INVALID");
-    }
-    const versionMatch = svg.match(/<!-- payload-version:(\d+) -->/);
-    const version = versionMatch?.[1] || "1";
-    const isByteString = version !== "1";
-
-    try {
-      const json = await base64ToString(match[1], isByteString);
-      const encodedData = JSON.parse(json);
-      if (!("encoded" in encodedData)) {
-        // legacy, un-encoded scene JSON
-        if (
-          "type" in encodedData &&
-          encodedData.type === EXPORT_DATA_TYPES.excalidraw
-        ) {
-          return json;
-        }
-        throw new Error("FAILED");
-      }
-      return await decode(encodedData);
+      return decode(encodedData);
     } catch (error: any) {
       console.error(error);
       throw new Error("FAILED");

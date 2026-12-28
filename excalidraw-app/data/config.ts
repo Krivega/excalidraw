@@ -12,14 +12,18 @@ import {
   saveFilesToHttpStorage,
   saveToHttpStorage,
 } from "./httpStorage";
+
 import type { StorageBackend } from "./StorageBackend";
 
 const firebaseStorage: StorageBackend = {
   isSaved: isSavedToFirebase,
-  saveToStorageBackend: saveToFirebase,
-  loadFromStorageBackend: loadFromFirebase,
+  saveToStorageBackend: ({ portal, elements, appState }) =>
+    saveToFirebase(portal, elements, appState),
+  loadFromStorageBackend: ({ roomId, roomKey, socket }) =>
+    loadFromFirebase(roomId, roomKey, socket),
   saveFilesToStorageBackend: saveFilesToFirebase,
-  loadFilesFromStorageBackend: loadFilesFromFirebase,
+  loadFilesFromStorageBackend: ({ prefix, decryptionKey, filesIds }) =>
+    loadFilesFromFirebase(prefix, decryptionKey, filesIds),
 };
 
 const httpStorage: StorageBackend = {
@@ -30,23 +34,8 @@ const httpStorage: StorageBackend = {
   loadFilesFromStorageBackend: loadFilesFromHttpStorage,
 };
 
-const storageBackends = new Map<string, StorageBackend>()
-  .set("firebase", firebaseStorage)
-  .set("http", httpStorage);
-
-export let storageBackend: StorageBackend | null = null;
-
-export async function getStorageBackend(storageBackendName: string = "http") {
-  if (storageBackend) {
-    return storageBackend;
-  }
-
-  if (storageBackends.has(storageBackendName)) {
-    storageBackend = storageBackends.get(storageBackendName) as StorageBackend;
-  } else {
-    console.warn("No storage backend found, default to firebase");
-    storageBackend = firebaseStorage;
-  }
-
-  return storageBackend;
-}
+// An embedded editor must not change the backend of another editor on the page.
+// Selection is synchronous so that an unmount can save before the socket closes.
+export const getStorageBackend = (
+  name: "http" | "firebase" = "http",
+): StorageBackend => (name === "http" ? httpStorage : firebaseStorage);

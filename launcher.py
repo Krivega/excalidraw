@@ -2,9 +2,7 @@
 # author: @alswl
 # usage:
 #
-# 1. modify nodejs process.env in src first
-# gsed -i 's/import.meta.env/window._env_/g' $(grep 'import.meta.env' -R -l src)
-# yarn build:app:docker
+# 1. EXCALIDRAW_DYNAMIC_ENV=true pnpm build:app:docker
 #
 # 2. using env
 # export VITE_APP_BACKEND_V2_GET_URL=http://127.0.0.1:3000/api/v2/
@@ -28,6 +26,7 @@
 
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -81,11 +80,10 @@ def gen_dot_env(root: str):
 
 
 def gen_env_js(root: str):
-    code = "window._env_ = {"
-    for name in get_envs():
-        val = get_env_or_default(name)
-        code += f"{name}: '{val}',"
-    code += "}"
+    settings = {name: get_env_or_default(name) for name in get_envs()}
+    # This script is embedded in HTML. Keep even multiline keys and quotes
+    # intact without allowing a value to close the script element.
+    code = "window._env_ = " + json.dumps(settings).replace("<", "\\u003c") + ";"
 
     with open(os.path.join(root, "env.js"), "w") as f:
         f.write(code)
@@ -104,12 +102,13 @@ def patch_index_html(root: str, script: str):
     if first is None:
         print("script not found")
         sys.exit(1)
-    if first.has_attr(PATCH_BY) and first[PATCH_BY] == ALSWL_EXCALIDRAW:
-        return
-    new_script = soup.new_tag("script")
-    new_script.string = script
-    new_script[PATCH_BY] = ALSWL_EXCALIDRAW
-    first.insert_before(new_script)
+    if first.get(PATCH_BY) == ALSWL_EXCALIDRAW:
+        first.string = script
+    else:
+        new_script = soup.new_tag("script")
+        new_script.string = script
+        new_script[PATCH_BY] = ALSWL_EXCALIDRAW
+        first.insert_before(new_script)
     with open(os.path.join(root, "index.html"), "w") as f:
         f.write(soup.prettify())
 

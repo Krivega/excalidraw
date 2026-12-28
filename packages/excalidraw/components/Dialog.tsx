@@ -1,21 +1,23 @@
 import clsx from "clsx";
 import React, { useEffect, useState } from "react";
+
+import { KEYS, queryFocusableElements } from "@excalidraw/common";
+
+import { useSetAtom } from "../editor-jotai";
 import { useCallbackRefState } from "../hooks/useCallbackRefState";
+import { t } from "../i18n";
+
 import {
   useExcalidrawContainer,
-  useDevice,
+  useEditorInterface,
   useExcalidrawSetAppState,
-} from "./App";
-import { KEYS } from "../keys";
-import "./Dialog.scss";
+} from "./App.context";
 import { Island } from "./Island";
+import { isLibraryMenuOpenAtom } from "./libraryMenuAtoms";
 import { Modal } from "./Modal";
-import { queryFocusableElements } from "../utils";
-import { useSetAtom } from "jotai";
-import { isLibraryMenuOpenAtom } from "./LibraryMenu";
-import { jotaiScope } from "../jotai";
-import { t } from "../i18n";
 import { CloseIcon } from "./icons";
+
+import "./Dialog.scss";
 
 export type DialogSize = number | "small" | "regular" | "wide" | undefined;
 
@@ -25,8 +27,12 @@ export interface DialogProps {
   size?: DialogSize;
   onCloseRequest(): void;
   title: React.ReactNode | false;
-  autofocus?: boolean;
+  /** `true` focuses the first control (after the close button), "dialog" the
+   * dialog itself */
+  autofocus?: boolean | "dialog";
   closeOnClickOutside?: boolean;
+  /** phones always show the button */
+  showCloseButton?: boolean;
 }
 
 function getDialogSize(size: DialogSize): number {
@@ -49,17 +55,21 @@ export const Dialog = (props: DialogProps) => {
   const [islandNode, setIslandNode] = useCallbackRefState<HTMLDivElement>();
   const [lastActiveElement] = useState(document.activeElement);
   const { id } = useExcalidrawContainer();
-  const isFullscreen = useDevice().viewport.isMobile;
+  const isFullscreen = useEditorInterface().formFactor === "phone";
 
   useEffect(() => {
     if (!islandNode) {
       return;
     }
 
+    // the modal's content, which can be focused, too
+    const container = islandNode.parentElement!;
     const focusableElements = queryFocusableElements(islandNode);
 
     setTimeout(() => {
-      if (focusableElements.length > 0 && props.autofocus !== false) {
+      if (props.autofocus === "dialog") {
+        container.focus();
+      } else if (focusableElements.length > 0 && props.autofocus !== false) {
         // If there's an element other than close, focus it.
         (focusableElements[1] || focusableElements[0]).focus();
       }
@@ -73,7 +83,10 @@ export const Dialog = (props: DialogProps) => {
           (element) => element === activeElement,
         );
 
-        if (currentIndex === 0 && event.shiftKey) {
+        if (
+          (currentIndex === 0 || activeElement === container) &&
+          event.shiftKey
+        ) {
           focusableElements[focusableElements.length - 1].focus();
           event.preventDefault();
         } else if (
@@ -86,13 +99,13 @@ export const Dialog = (props: DialogProps) => {
       }
     };
 
-    islandNode.addEventListener("keydown", handleKeyDown);
+    container.addEventListener("keydown", handleKeyDown);
 
-    return () => islandNode.removeEventListener("keydown", handleKeyDown);
+    return () => container.removeEventListener("keydown", handleKeyDown);
   }, [islandNode, props.autofocus]);
 
   const setAppState = useExcalidrawSetAppState();
-  const setIsLibraryMenuOpen = useSetAtom(isLibraryMenuOpenAtom, jotaiScope);
+  const setIsLibraryMenuOpen = useSetAtom(isLibraryMenuOpenAtom);
 
   const onClose = () => {
     setAppState({ openMenu: null });
@@ -117,7 +130,7 @@ export const Dialog = (props: DialogProps) => {
             <span className="Dialog__titleContent">{props.title}</span>
           </h2>
         )}
-        {isFullscreen && (
+        {(isFullscreen || props.showCloseButton) && (
           <button
             className="Dialog__close"
             onClick={onClose}

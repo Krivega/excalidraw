@@ -10,6 +10,12 @@ const config = {
   // We need to specify the envDir since now there are no
   //more located in parallel with the vite.config.ts file but in parent dir
   envDir: "../",
+  resolve: {
+    conditions: ["excalidraw-source"],
+  },
+  css: {
+    preprocessorOptions: { scss: { api: "modern-compiler" } },
+  },
   build: {
     rollupOptions: {
       output: {
@@ -37,7 +43,10 @@ const config = {
       eslint:
         envVars.VITE_APP_ENABLE_ESLINT === "false"
           ? undefined
-          : { lintCommand: 'eslint "./**/*.{js,ts,tsx}"' },
+          : {
+              lintCommand:
+                'eslint --ignore-path ../.eslintignore "./**/*.{js,ts,tsx}"',
+            },
       overlay: {
         initialIsOpen: envVars.VITE_APP_COLLAPSE_OVERLAY === "false",
         badgeStyle: "margin-bottom: 4rem; margin-left: 1rem",

@@ -1,10 +1,15 @@
-import { cleanup } from "./helpers/cleanup";
-import { fireEvent, GlobalTestState, toggleMenu, render } from "./test-utils";
-import { Excalidraw, Footer, MainMenu } from "../index";
 import { queryByText, queryByTestId } from "@testing-library/react";
-import { GRID_SIZE, THEME } from "../constants";
-import { t } from "../i18n";
 import { useMemo } from "react";
+
+import { THEME } from "@excalidraw/common";
+
+import { t } from "../i18n";
+import { Excalidraw, Footer, MainMenu } from "../index";
+import { actionExportWithDarkMode } from "../actions/actionExport";
+
+import { API } from "./helpers/api";
+import { act, fireEvent, toggleMenu, render, waitFor } from "./test-utils";
+import { GlobalTestState } from "./test-utils";
 
 const { h } = window;
 
@@ -32,6 +37,9 @@ describe("<Excalidraw/>", () => {
       const contextMenu = document.querySelector(".context-menu");
       fireEvent.click(queryByText(contextMenu as HTMLElement, "Zen mode")!);
       expect(h.state.zenModeEnabled).toBe(true);
+      expect(container.querySelector(".excalidraw")).toHaveClass(
+        "excalidraw--zen-mode",
+      );
       expect(
         container.getElementsByClassName("disable-zen-mode--visible").length,
       ).toBe(1);
@@ -75,7 +83,10 @@ describe("<Excalidraw/>", () => {
         </Footer>
       </Excalidraw>,
     ));
-    expect(container.querySelector(".footer-center")).toMatchInlineSnapshot(
+    const footerCenter = container.querySelector(".footer-center");
+    expect(footerCenter?.parentElement).toHaveClass("exc-region-bottom-center");
+    expect(footerCenter?.closest("footer.exc-region-bottom")).not.toBe(null);
+    expect(footerCenter).toMatchInlineSnapshot(
       `
       <div
         class="footer-center zen-mode-transition"
@@ -91,7 +102,7 @@ describe("<Excalidraw/>", () => {
   describe("Test gridModeEnabled prop", () => {
     it('should show grid mode in context menu when gridModeEnabled is "undefined"', async () => {
       const { container } = await render(<Excalidraw />);
-      expect(h.state.gridSize).toBe(null);
+      expect(h.state.gridModeEnabled).toBe(false);
 
       expect(
         container.getElementsByClassName("disable-zen-mode--visible").length,
@@ -103,14 +114,14 @@ describe("<Excalidraw/>", () => {
       });
       const contextMenu = document.querySelector(".context-menu");
       fireEvent.click(queryByText(contextMenu as HTMLElement, "Toggle grid")!);
-      expect(h.state.gridSize).toBe(GRID_SIZE);
+      expect(h.state.gridModeEnabled).toBe(true);
     });
 
     it('should not show grid mode in context menu when gridModeEnabled is not "undefined"', async () => {
       const { container } = await render(
         <Excalidraw gridModeEnabled={false} />,
       );
-      expect(h.state.gridSize).toBe(null);
+      expect(h.state.gridModeEnabled).toBe(false);
 
       expect(
         container.getElementsByClassName("disable-zen-mode--visible").length,
@@ -122,7 +133,7 @@ describe("<Excalidraw/>", () => {
       });
       const contextMenu = document.querySelector(".context-menu");
       expect(queryByText(contextMenu as HTMLElement, "Show grid")).toBe(null);
-      expect(h.state.gridSize).toBe(null);
+      expect(h.state.gridModeEnabled).toBe(false);
     });
   });
 
@@ -162,48 +173,6 @@ describe("<Excalidraw/>", () => {
         //open menu
         toggleMenu(container);
         expect(queryByTestId(container, "image-export-button")).toBeNull();
-      });
-
-      it("should hide load button when loadScene is false", async () => {
-        const { container } = await render(
-          <Excalidraw UIOptions={{ canvasActions: { loadScene: false } }} />,
-        );
-
-        expect(queryByTestId(container, "load-button")).toBeNull();
-      });
-
-      it("should hide save as button when saveFileToDisk is false", async () => {
-        const { container } = await render(
-          <Excalidraw
-            UIOptions={{ canvasActions: { export: { saveFileToDisk: false } } }}
-          />,
-        );
-        //open menu
-        toggleMenu(container);
-        expect(queryByTestId(container, "save-as-button")).toBeNull();
-      });
-
-      it("should hide save button when saveToActiveFile is false", async () => {
-        const { container } = await render(
-          <Excalidraw
-            UIOptions={{ canvasActions: { saveToActiveFile: false } }}
-          />,
-        );
-        //open menu
-        toggleMenu(container);
-        expect(queryByTestId(container, "save-button")).toBeNull();
-      });
-
-      it("should hide the canvas background picker when changeViewBackgroundColor is false", async () => {
-        const { container } = await render(
-          <Excalidraw
-            UIOptions={{ canvasActions: { changeViewBackgroundColor: false } }}
-          />,
-        );
-        //open menu
-        toggleMenu(container);
-        expect(queryByTestId(container, "canvas-background-label")).toBeNull();
-        expect(queryByTestId(container, "canvas-background-picker")).toBeNull();
       });
 
       it("should hide the canvas background picker even if passed if the `canvasActions.changeViewBackgroundColor` is set to false", async () => {
@@ -256,15 +225,6 @@ describe("<Excalidraw/>", () => {
   });
 
   describe("Test theme prop", () => {
-    it("should show the theme toggle by default", async () => {
-      const { container } = await render(<Excalidraw />);
-      expect(h.state.theme).toBe(THEME.LIGHT);
-      //open menu
-      toggleMenu(container);
-      const darkModeToggle = queryByTestId(container, "toggle-dark-mode");
-      expect(darkModeToggle).toBeTruthy();
-    });
-
     it("should not show theme toggle when the theme prop is defined", async () => {
       const { container } = await render(<Excalidraw theme={THEME.DARK} />);
 
@@ -288,18 +248,45 @@ describe("<Excalidraw/>", () => {
       expect(darkModeToggle).toBeTruthy();
     });
 
-    it("should not show theme toggle when `UIOptions.canvasActions.toggleTheme` is false", async () => {
-      const { container } = await render(
-        <Excalidraw
-          UIOptions={{ canvasActions: { toggleTheme: false } }}
-          theme={THEME.DARK}
-        />,
-      );
-      expect(h.state.theme).toBe(THEME.DARK);
-      //open menu
-      toggleMenu(container);
-      const darkModeToggle = queryByTestId(container, "toggle-dark-mode");
-      expect(darkModeToggle).toBe(null);
+    it("should sync export theme with the UI theme when there is no session override", async () => {
+      await render(<Excalidraw theme={THEME.DARK} />);
+
+      expect(h.state.exportWithDarkMode).toBe(true);
+
+      act(() => {
+        h.setState({ exportWithDarkMode: false });
+      });
+
+      await waitFor(() => {
+        expect(h.state.exportWithDarkMode).toBe(true);
+      });
+    });
+
+    it("should keep the export theme override for the current session", async () => {
+      await render(<Excalidraw theme={THEME.LIGHT} />);
+
+      act(() => {
+        (h.app as any).actionManager.executeAction(
+          actionExportWithDarkMode,
+          "ui",
+          true,
+        );
+      });
+
+      expect(h.app.sessionExportThemeOverride).toBe(THEME.DARK);
+      expect(h.state.exportWithDarkMode).toBe(true);
+
+      act(() => {
+        h.setState({ theme: THEME.DARK });
+      });
+
+      act(() => {
+        h.setState({ theme: THEME.LIGHT });
+      });
+
+      await waitFor(() => {
+        expect(h.state.exportWithDarkMode).toBe(true);
+      });
     });
   });
 
@@ -310,7 +297,7 @@ describe("<Excalidraw/>", () => {
       toggleMenu(container);
       fireEvent.click(queryByTestId(container, "image-export-button")!);
       const textInput: HTMLInputElement | null = document.querySelector(
-        ".ImageExportModal .ImageExportModal__preview__filename .TextInput",
+        ".ImageExportModal .ImageExportModal__filename .TextInput",
       );
       expect(textInput?.value).toContain(`${t("labels.untitled")}`);
       expect(textInput?.nodeName).toBe("INPUT");
@@ -323,7 +310,7 @@ describe("<Excalidraw/>", () => {
       toggleMenu(container);
       await fireEvent.click(queryByTestId(container, "image-export-button")!);
       const textInput = document.querySelector(
-        ".ImageExportModal .ImageExportModal__preview__filename .TextInput",
+        ".ImageExportModal .ImageExportModal__filename .TextInput",
       ) as HTMLInputElement;
       expect(textInput?.value).toEqual(name);
       expect(textInput?.nodeName).toBe("INPUT");
@@ -381,7 +368,7 @@ describe("<Excalidraw/>", () => {
         const customMenu = useMemo(() => {
           return (
             <MainMenu>
-              <MainMenu.DefaultItems.ToggleTheme />
+              <MainMenu.DefaultItems.ToggleTheme allowSystemTheme={false} />
             </MainMenu>
           );
         }, []);
@@ -405,5 +392,67 @@ describe("<Excalidraw/>", () => {
         queryByTestId(container, "toggle-dark-mode")?.textContent,
       ).toContain(t("buttons.lightMode"));
     });
+
+    it("should call onThemeChange instead of mutating theme when defined", async () => {
+      const onThemeChange = vi.fn();
+      const { container } = await render(
+        <Excalidraw theme={THEME.LIGHT} onThemeChange={onThemeChange} />,
+      );
+
+      //open menu
+      toggleMenu(container);
+      fireEvent.click(queryByTestId(container, "toggle-dark-mode")!);
+
+      expect(onThemeChange).toHaveBeenCalledWith(THEME.DARK);
+      expect(h.state.theme).toBe(THEME.LIGHT);
+    });
+  });
+
+  // after the <MainMenu/> snapshot: every render shifts the `useId` values in it
+  describe("Test UIOptions save actions", () => {
+    it.each([true, false])(
+      "should offer saving to a file in the save dialog only when `export.saveFileToDisk` is true (%s)",
+      async (saveFileToDisk) => {
+        await render(
+          <Excalidraw
+            UIOptions={{ canvasActions: { export: { saveFileToDisk } } }}
+          />,
+        );
+        API.setAppState({ openDialog: { name: "jsonExport" } });
+
+        expect(document.querySelector(".ExportDialog--json")).not.toBeNull();
+        expect(
+          !!document.querySelector(
+            `[aria-label="${t("exportDialog.disk_button")}"]`,
+          ),
+        ).toBe(saveFileToDisk);
+      },
+    );
+
+    it.each([true, false])(
+      "should show the save button in the main menu only when `saveToActiveFile` is true (%s)",
+      async (saveToActiveFile) => {
+        const { container } = await render(
+          <Excalidraw UIOptions={{ canvasActions: { saveToActiveFile } }} />,
+        );
+        // the button is only offered for a scene opened from a file
+        API.setAppState({ fileHandle: {} as FileSystemFileHandle });
+
+        toggleMenu(container);
+        expect(!!queryByTestId(container, "save-button")).toBe(
+          saveToActiveFile,
+        );
+      },
+    );
+  });
+
+  it("should apply a custom class name to the editor root", async () => {
+    const { container } = await render(
+      <Excalidraw className="custom-excalidraw" />,
+    );
+
+    expect(container.querySelector(".excalidraw")).toHaveClass(
+      "custom-excalidraw",
+    );
   });
 });

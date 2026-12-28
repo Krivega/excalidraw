@@ -1,47 +1,86 @@
-import { cleanup } from "./helpers/cleanup";
-import * as StaticScene from "../renderer/staticScene";
+import React from "react";
 import {
-  GlobalTestState,
-  act,
-  assertSelectedElements,
-  render,
-  togglePopover,
-} from "./test-utils";
-import { Excalidraw } from "../index";
-import { Keyboard, Pointer, UI } from "./helpers/ui";
-import { API } from "./helpers/api";
-import { getDefaultAppState } from "../appState";
-import { fireEvent, queryByTestId, waitFor } from "@testing-library/react";
-import { createUndoAction, createRedoAction } from "../actions/actionHistory";
-import { actionToggleViewMode } from "../actions/actionToggleViewMode";
-import { EXPORT_DATA_TYPES, MIME_TYPES } from "../constants";
-import type { AppState, ExcalidrawImperativeAPI } from "../types";
-import { arrayToMap, resolvablePromise } from "../utils";
+  queryByText,
+  fireEvent,
+  queryByTestId,
+  waitFor,
+} from "@testing-library/react";
+import { vi } from "vitest";
+import { pointFrom } from "@excalidraw/math";
+
+import { newElementWith } from "@excalidraw/element";
+
 import {
+  EXPORT_DATA_TYPES,
+  MIME_TYPES,
+  ORIG_ID,
+  KEYS,
+  arrayToMap,
   COLOR_PALETTE,
   DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX,
   DEFAULT_ELEMENT_STROKE_COLOR_INDEX,
-} from "../colors";
-import { KEYS } from "../keys";
-import { newElementWith } from "../element/mutateElement";
+  reseed,
+  randomId,
+} from "@excalidraw/common";
+
+import { StoreDelta } from "@excalidraw/history";
+
+import { CaptureUpdateAction } from "@excalidraw/history";
+
+import { ElementsDelta, AppStateDelta } from "@excalidraw/history";
+
+import type { LocalPoint, Radians } from "@excalidraw/math";
+
 import type {
+  ExcalidrawElbowArrowElement,
+  ExcalidrawElement,
   ExcalidrawFrameElement,
   ExcalidrawGenericElement,
   ExcalidrawLinearElement,
   ExcalidrawTextElement,
+  FileId,
+  FixedPointBinding,
   FractionalIndex,
   SceneElementsMap,
-} from "../element/types";
+} from "@excalidraw/element/types";
+
+import "../global.d.ts";
+
 import {
   actionSendBackward,
   actionBringForward,
   actionSendToBack,
 } from "../actions";
-import { vi } from "vitest";
-import { queryByText } from "@testing-library/react";
-import { HistoryEntry } from "../history";
-import { AppStateChange, ElementsChange } from "../change";
-import { Snapshot, StoreAction } from "../store";
+import { createUndoAction, createRedoAction } from "../actions/actionHistory";
+import { actionToggleViewMode } from "../actions/actionToggleViewMode";
+import * as StaticScene from "../renderer/staticScene";
+import { getDefaultAppState } from "../appState";
+import { Excalidraw } from "../index";
+import { createPasteEvent } from "../clipboard";
+
+import * as blobModule from "../data/blob";
+
+import {
+  DEER_IMAGE_DIMENSIONS,
+  SMILEY_IMAGE_DIMENSIONS,
+} from "./fixtures/constants";
+import { API } from "./helpers/api";
+import { Keyboard, Pointer, UI } from "./helpers/ui";
+import { getTextEditor } from "./queries/dom";
+import { INITIALIZED_IMAGE_PROPS } from "./helpers/constants";
+import { mockMultipleHTMLImageElements } from "./helpers/mocks";
+import {
+  act,
+  assertSelectedElements,
+  render,
+  togglePopover,
+  getCloneByOrigId,
+  checkpointHistory,
+  unmountComponent,
+} from "./test-utils";
+import { GlobalTestState } from "./test-utils";
+
+import type { AppState } from "../types";
 
 const { h } = window;
 
@@ -60,13 +99,15 @@ const checkpoint = (name: string) => {
     ...strippedAppState
   } = h.state;
   expect(strippedAppState).toMatchSnapshot(`[${name}] appState`);
-  expect(h.history).toMatchSnapshot(`[${name}] history`);
   expect(h.elements.length).toMatchSnapshot(`[${name}] number of elements`);
+
   h.elements
     .map(({ seed, versionNonce, ...strippedElement }) => strippedElement)
     .forEach((element, i) =>
       expect(element).toMatchSnapshot(`[${name}] element ${i}`),
     );
+
+  checkpointHistory(h.history, name);
 };
 
 const renderStaticScene = vi.spyOn(StaticScene, "renderStaticScene");
@@ -80,7 +121,24 @@ const violet = COLOR_PALETTE.violet[DEFAULT_ELEMENT_BACKGROUND_COLOR_INDEX];
 
 describe("history", () => {
   beforeEach(() => {
+    unmountComponent();
     renderStaticScene.mockClear();
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+
+    reseed(7);
+
+    const generateIdSpy = vi.spyOn(blobModule, "generateIdFromFile");
+    const resizeFileSpy = vi.spyOn(blobModule, "resizeImageFile");
+
+    generateIdSpy.mockImplementation(() =>
+      Promise.resolve(randomId() as FileId),
+    );
+    resizeFileSpy.mockImplementation((file: File) => Promise.resolve(file));
+
+    Object.assign(document, {
+      elementFromPoint: () => GlobalTestState.canvas,
+    });
   });
 
   afterEach(() => {
@@ -88,18 +146,118 @@ describe("history", () => {
   });
 
   describe("singleplayer undo/redo", () => {
+    it("keeps a font repair deferred during a drag out of the drag's undo entry", async () => {
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
+
+      // created before its family is in - bakes in the fallback metrics
+      const text = API.createElement({
+        type: "text",
+        text: "drag me",
+        x: 10,
+        y: 10,
+        fontFamily: "test.historyrepair:Font",
+      });
+      API.updateScene({
+        elements: [text],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+      API.setSelectedElements([text]);
+
+      const originalLineHeight = text.lineHeight;
+      expect(originalLineHeight).not.toBe(2);
+
+      // drag the element...
+      mouse.downAt(text.x + text.width / 2, text.y + text.height / 2);
+      mouse.moveTo(text.x + text.width / 2 + 30, text.y + text.height / 2);
+
+      // ...and let its font settle mid-drag - the repair of text measured
+      // before that (see `AppFonts.repairTextOnFontLoad`) must defer, as
+      // mutating mid-gesture would corrupt the gesture's undo entry
+      // (`CaptureUpdateAction.NEVER` outranks the gesture's `EVENTUALLY`)
+      act(() => {
+        h.app.fonts.instance.runSceneRepair(() => {
+          h.app.scene.mutateElement(
+            h.app.scene.getElement(text.id) as ExcalidrawTextElement,
+            { lineHeight: 2 as ExcalidrawTextElement["lineHeight"] },
+          );
+        });
+      });
+      expect((h.elements[0] as ExcalidrawTextElement).lineHeight).toBe(
+        originalLineHeight,
+      );
+
+      mouse.up();
+
+      // the gesture got captured, then the repair ran in its own
+      // non-capturable pass
+      await waitFor(() =>
+        expect((h.elements[0] as ExcalidrawTextElement).lineHeight).toBe(2),
+      );
+      expect(h.elements[0].x).not.toBe(10);
+
+      // creation baseline + the drag
+      expect(API.getUndoStack().length).toBe(2);
+      Keyboard.undo();
+
+      // undo reverts the drag - and only the drag; the repair is not part
+      // of its entry
+      expect(h.elements[0].x).toBe(10);
+      expect((h.elements[0] as ExcalidrawTextElement).lineHeight).toBe(2);
+    });
+
+    it("keeps a font repair deferred during a text edit out of the edit's undo entry", async () => {
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
+
+      UI.clickTool("text");
+      mouse.clickAt(100, 100);
+      const editor = await getTextEditor();
+      fireEvent.input(editor, { target: { value: "hello" } });
+
+      const text = h.elements[0] as ExcalidrawTextElement;
+      expect(text.text).toBe("hello");
+
+      // its font settles while typing - the repair must defer, as typing
+      // isn't captured until submitted: a `CaptureUpdateAction.NEVER` commit
+      // would take what's been typed into the snapshot, out of undo's reach
+      act(() => {
+        h.app.fonts.instance.runSceneRepair(() => {
+          h.app.scene.mutateElement(
+            h.app.scene.getElement(text.id) as ExcalidrawTextElement,
+            { lineHeight: 2 as ExcalidrawTextElement["lineHeight"] },
+          );
+        });
+      });
+      // (and something commits meanwhile, i.e. the font load's rerender)
+      act(() => {
+        h.app.scene.triggerUpdate();
+      });
+      expect((h.elements[0] as ExcalidrawTextElement).lineHeight).not.toBe(2);
+
+      Keyboard.exitTextEditor(editor);
+
+      // the edit got captured, then the repair ran in its own
+      // non-capturable pass
+      await waitFor(() =>
+        expect((h.elements[0] as ExcalidrawTextElement).lineHeight).toBe(2),
+      );
+      expect(API.getUndoStack().length).toBe(1);
+
+      Keyboard.undo();
+      expect(h.elements[0].isDeleted).toBe(true);
+    });
+
     it("should not collapse when applying corrupted history entry", async () => {
       await render(<Excalidraw handleKeyboardGlobally={true} />);
       const rect = API.createElement({ type: "rectangle" });
 
-      h.elements = [rect];
+      API.setElements([rect]);
 
-      const corrupedEntry = HistoryEntry.create(
-        AppStateChange.empty(),
-        ElementsChange.empty(),
+      const corrupedEntry = StoreDelta.create(
+        ElementsDelta.empty(),
+        AppStateDelta.empty(),
       );
 
-      vi.spyOn(corrupedEntry, "applyTo").mockImplementation(() => {
+      vi.spyOn(corrupedEntry.elements, "applyTo").mockImplementation(() => {
         throw new Error("Oh no, I am corrupted!");
       });
 
@@ -114,7 +272,6 @@ describe("history", () => {
             h.history.undo(
               arrayToMap(h.elements) as SceneElementsMap,
               appState,
-              Snapshot.empty(),
             ) as any,
         );
       } catch (e) {
@@ -135,7 +292,6 @@ describe("history", () => {
             h.history.redo(
               arrayToMap(h.elements) as SceneElementsMap,
               appState,
-              Snapshot.empty(),
             ) as any,
         );
       } catch (e) {
@@ -153,7 +309,7 @@ describe("history", () => {
       const rect1 = API.createElement({ type: "rectangle", groupIds: ["A"] });
       const rect2 = API.createElement({ type: "rectangle", groupIds: ["A"] });
 
-      h.elements = [rect1, rect2];
+      API.setElements([rect1, rect2]);
       mouse.select(rect1);
       assertSelectedElements([rect1, rect2]);
       expect(h.state.selectedGroupIds).toEqual({ A: true });
@@ -168,21 +324,14 @@ describe("history", () => {
     });
 
     it("should not end up with history entry when there are no elements changes", async () => {
-      const excalidrawAPIPromise = resolvablePromise<ExcalidrawImperativeAPI>();
-      await render(
-        <Excalidraw
-          excalidrawAPI={(api) => excalidrawAPIPromise.resolve(api as any)}
-          handleKeyboardGlobally={true}
-        />,
-      );
-      const excalidrawAPI = await excalidrawAPIPromise;
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
 
       const rect1 = API.createElement({ type: "rectangle" });
       const rect2 = API.createElement({ type: "rectangle" });
 
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [rect1, rect2],
-        storeAction: StoreAction.CAPTURE,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
 
       expect(API.getUndoStack().length).toBe(1);
@@ -192,9 +341,9 @@ describe("history", () => {
         expect.objectContaining({ id: rect2.id, isDeleted: false }),
       ]);
 
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [rect1, rect2],
-        storeAction: StoreAction.CAPTURE, // even though the flag is on, same elements are passed, nothing to commit
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY, // even though the flag is on, same elements are passed, nothing to commit
       });
       expect(API.getUndoStack().length).toBe(1);
       expect(API.getRedoStack().length).toBe(0);
@@ -202,6 +351,37 @@ describe("history", () => {
         expect.objectContaining({ id: rect1.id, isDeleted: false }),
         expect.objectContaining({ id: rect2.id, isDeleted: false }),
       ]);
+    });
+
+    it("should not modify anything on unrelated appstate change", async () => {
+      const rect = API.createElement({ type: "rectangle" });
+      await render(
+        <Excalidraw
+          handleKeyboardGlobally={true}
+          initialData={{
+            elements: [rect],
+          }}
+        />,
+      );
+
+      API.updateScene({
+        appState: {
+          viewModeEnabled: true,
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      await waitFor(() => {
+        expect(h.state.viewModeEnabled).toBe(true);
+        expect(API.getUndoStack().length).toBe(0);
+        expect(API.getRedoStack().length).toBe(0);
+        expect(h.elements).toEqual([
+          expect.objectContaining({ id: rect.id, isDeleted: false }),
+        ]);
+        expect(h.store.snapshot.elements.get(rect.id)).toEqual(
+          expect.objectContaining({ id: rect.id, isDeleted: false }),
+        );
+      });
     });
 
     it("should not clear the redo stack on standalone appstate change", async () => {
@@ -236,7 +416,8 @@ describe("history", () => {
         expect.objectContaining({ id: rect2.id, isDeleted: true }),
       ]);
 
-      mouse.downAt(0, 0);
+      mouse.downAt(-10, -10);
+      mouse.moveTo(25, 25);
       mouse.moveTo(50, 50);
       mouse.upAt(50, 50);
       expect(API.getUndoStack().length).toBe(3);
@@ -439,10 +620,10 @@ describe("history", () => {
         expect(h.history.isUndoStackEmpty).toBeTruthy();
       });
 
-      const undoAction = createUndoAction(h.history, h.store);
-      const redoAction = createRedoAction(h.history, h.store);
+      const undoAction = createUndoAction(h.history);
+      const redoAction = createRedoAction(h.history);
       // noop
-      act(() => h.app.actionManager.executeAction(undoAction));
+      API.executeAction(undoAction);
       expect(h.elements).toEqual([
         expect.objectContaining({ id: "A", isDeleted: false }),
       ]);
@@ -451,21 +632,21 @@ describe("history", () => {
         expect.objectContaining({ id: "A" }),
         expect.objectContaining({ id: rectangle.id }),
       ]);
-      act(() => h.app.actionManager.executeAction(undoAction));
+      API.executeAction(undoAction);
       expect(h.elements).toEqual([
         expect.objectContaining({ id: "A", isDeleted: false }),
         expect.objectContaining({ id: rectangle.id, isDeleted: true }),
       ]);
 
       // noop
-      act(() => h.app.actionManager.executeAction(undoAction));
+      API.executeAction(undoAction);
       expect(h.elements).toEqual([
         expect.objectContaining({ id: "A", isDeleted: false }),
         expect.objectContaining({ id: rectangle.id, isDeleted: true }),
       ]);
       expect(API.getUndoStack().length).toBe(0);
 
-      act(() => h.app.actionManager.executeAction(redoAction));
+      API.executeAction(redoAction);
       expect(h.elements).toEqual([
         expect.objectContaining({ id: "A", isDeleted: false }),
         expect.objectContaining({ id: rectangle.id, isDeleted: false }),
@@ -490,21 +671,24 @@ describe("history", () => {
         expect(h.elements).toEqual([expect.objectContaining({ id: "A" })]),
       );
 
-      API.drop(
-        new Blob(
-          [
-            JSON.stringify({
-              type: EXPORT_DATA_TYPES.excalidraw,
-              appState: {
-                ...getDefaultAppState(),
-                viewBackgroundColor: "#000",
-              },
-              elements: [API.createElement({ type: "rectangle", id: "B" })],
-            }),
-          ],
-          { type: MIME_TYPES.json },
-        ),
-      );
+      await API.drop([
+        {
+          kind: "file",
+          file: new Blob(
+            [
+              JSON.stringify({
+                type: EXPORT_DATA_TYPES.excalidraw,
+                appState: {
+                  ...getDefaultAppState(),
+                  viewBackgroundColor: "#000",
+                },
+                elements: [API.createElement({ type: "rectangle", id: "B" })],
+              }),
+            ],
+            { type: MIME_TYPES.json },
+          ),
+        },
+      ]);
 
       await waitFor(() => expect(API.getUndoStack().length).toBe(1));
       expect(h.state.viewBackgroundColor).toBe("#000");
@@ -516,9 +700,9 @@ describe("history", () => {
         expect.objectContaining({ id: "B", isDeleted: false }),
       ]);
 
-      const undoAction = createUndoAction(h.history, h.store);
-      const redoAction = createRedoAction(h.history, h.store);
-      act(() => h.app.actionManager.executeAction(undoAction));
+      const undoAction = createUndoAction(h.history);
+      const redoAction = createRedoAction(h.history);
+      API.executeAction(undoAction);
 
       expect(API.getSnapshot()).toEqual([
         expect.objectContaining({ id: "A", isDeleted: false }),
@@ -530,7 +714,7 @@ describe("history", () => {
       ]);
       expect(h.state.viewBackgroundColor).toBe("#FFF");
 
-      act(() => h.app.actionManager.executeAction(redoAction));
+      API.executeAction(redoAction);
       expect(h.state.viewBackgroundColor).toBe("#000");
       expect(API.getSnapshot()).toEqual([
         expect.objectContaining({ id: "A", isDeleted: true }),
@@ -542,11 +726,209 @@ describe("history", () => {
       ]);
     });
 
+    it("should create new history entry on embeddable link drag&drop", async () => {
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
+
+      const link = "https://www.youtube.com/watch?v=gkGMXY0wekg";
+      await API.drop([
+        {
+          kind: "string",
+          value: link,
+          type: MIME_TYPES.text,
+        },
+      ]);
+
+      await waitFor(() => {
+        expect(API.getUndoStack().length).toBe(1);
+        expect(API.getRedoStack().length).toBe(0);
+        expect(h.elements).toEqual([
+          expect.objectContaining({
+            type: "embeddable",
+            link,
+          }),
+        ]);
+      });
+
+      Keyboard.undo();
+      expect(API.getUndoStack().length).toBe(0);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          type: "embeddable",
+          link,
+          isDeleted: true,
+        }),
+      ]);
+
+      Keyboard.redo();
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(0);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          type: "embeddable",
+          link,
+          isDeleted: false,
+        }),
+      ]);
+    });
+
+    // not imported from ./image.test: importing a test file registers its
+    // tests in this file as well
+    const setupImageTest = async () => {
+      await render(
+        <Excalidraw autoFocus={true} handleKeyboardGlobally={true} />,
+      );
+
+      h.state.height = 1000;
+
+      mockMultipleHTMLImageElements(
+        [DEER_IMAGE_DIMENSIONS, SMILEY_IMAGE_DIMENSIONS].map((size) => [
+          size.width,
+          size.height,
+        ]),
+      );
+    };
+
+    const assertImageTest = async () => {
+      await waitFor(() => {
+        expect(API.getUndoStack().length).toBe(1);
+        expect(API.getRedoStack().length).toBe(0);
+
+        // need to check that delta actually contains initialized image elements (with fileId & natural dimensions)
+        expect(
+          Object.values(h.history.undoStack[0].elements.removed).map(
+            (val) => val.deleted,
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            ...INITIALIZED_IMAGE_PROPS,
+            ...DEER_IMAGE_DIMENSIONS,
+          }),
+          expect.objectContaining({
+            ...INITIALIZED_IMAGE_PROPS,
+            ...SMILEY_IMAGE_DIMENSIONS,
+          }),
+        ]);
+      });
+
+      Keyboard.undo();
+      expect(API.getUndoStack().length).toBe(0);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          ...INITIALIZED_IMAGE_PROPS,
+          isDeleted: true,
+          ...DEER_IMAGE_DIMENSIONS,
+        }),
+        expect.objectContaining({
+          ...INITIALIZED_IMAGE_PROPS,
+          isDeleted: true,
+          ...SMILEY_IMAGE_DIMENSIONS,
+        }),
+      ]);
+
+      Keyboard.redo();
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(0);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          ...INITIALIZED_IMAGE_PROPS,
+          isDeleted: false,
+          ...DEER_IMAGE_DIMENSIONS,
+        }),
+        expect.objectContaining({
+          ...INITIALIZED_IMAGE_PROPS,
+          isDeleted: false,
+          ...SMILEY_IMAGE_DIMENSIONS,
+        }),
+      ]);
+    };
+
+    it("should create new history entry on image drag&drop", async () => {
+      await setupImageTest();
+
+      await API.drop(
+        (
+          await Promise.all([
+            API.loadFile("./fixtures/deer.png"),
+            API.loadFile("./fixtures/smiley.png"),
+          ])
+        ).map((file) => ({
+          kind: "file",
+          file,
+        })),
+      );
+
+      await assertImageTest();
+    });
+
+    it("should create new history entry on image paste", async () => {
+      await setupImageTest();
+
+      document.dispatchEvent(
+        createPasteEvent({
+          files: await Promise.all([
+            API.loadFile("./fixtures/deer.png"),
+            API.loadFile("./fixtures/smiley.png"),
+          ]),
+        }),
+      );
+
+      await assertImageTest();
+    });
+
+    it("should create new history entry on embeddable link paste", async () => {
+      await render(
+        <Excalidraw autoFocus={true} handleKeyboardGlobally={true} />,
+      );
+
+      const link = "https://www.youtube.com/watch?v=gkGMXY0wekg";
+
+      document.dispatchEvent(
+        createPasteEvent({
+          types: {
+            "text/plain": link,
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        expect(API.getUndoStack().length).toBe(1);
+        expect(API.getRedoStack().length).toBe(0);
+        expect(h.elements).toEqual([
+          expect.objectContaining({
+            type: "embeddable",
+            link,
+          }),
+        ]);
+      });
+
+      Keyboard.undo();
+      expect(API.getUndoStack().length).toBe(0);
+      expect(API.getRedoStack().length).toBe(1);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          type: "embeddable",
+          link,
+          isDeleted: true,
+        }),
+      ]);
+
+      Keyboard.redo();
+      expect(API.getUndoStack().length).toBe(1);
+      expect(API.getRedoStack().length).toBe(0);
+      expect(h.elements).toEqual([
+        expect.objectContaining({
+          type: "embeddable",
+          link,
+          isDeleted: false,
+        }),
+      ]);
+    });
+
     it("should support appstate name or viewBackgroundColor change", async () => {
-      const excalidrawAPIPromise = resolvablePromise<ExcalidrawImperativeAPI>();
       await render(
         <Excalidraw
-          excalidrawAPI={(api) => excalidrawAPIPromise.resolve(api as any)}
           handleKeyboardGlobally={true}
           initialData={{
             appState: {
@@ -556,24 +938,26 @@ describe("history", () => {
           }}
         />,
       );
-      const excalidrawAPI = await excalidrawAPIPromise;
 
-      excalidrawAPI.updateScene({
+      expect(h.state.isLoading).toBe(false);
+      expect(h.state.name).toBe("Old name");
+
+      API.updateScene({
         appState: {
           name: "New name",
         },
-        storeAction: StoreAction.CAPTURE,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
 
       expect(API.getUndoStack().length).toBe(1);
       expect(API.getRedoStack().length).toBe(0);
       expect(h.state.name).toBe("New name");
 
-      excalidrawAPI.updateScene({
+      API.updateScene({
         appState: {
           viewBackgroundColor: "#000",
         },
-        storeAction: StoreAction.CAPTURE,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       expect(API.getUndoStack().length).toBe(2);
       expect(API.getRedoStack().length).toBe(0);
@@ -581,12 +965,12 @@ describe("history", () => {
       expect(h.state.viewBackgroundColor).toBe("#000");
 
       // just to double check that same change is not recorded
-      excalidrawAPI.updateScene({
+      API.updateScene({
         appState: {
           name: "New name",
           viewBackgroundColor: "#000",
         },
-        storeAction: StoreAction.CAPTURE,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
       expect(API.getUndoStack().length).toBe(2);
       expect(API.getRedoStack().length).toBe(0);
@@ -754,11 +1138,11 @@ describe("history", () => {
       // leave editor
       Keyboard.keyPress(KEYS.ESCAPE);
 
-      expect(API.getUndoStack().length).toBe(6);
+      expect(API.getUndoStack().length).toBe(5);
       expect(API.getRedoStack().length).toBe(0);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(h.state.selectedLinearElement).not.toBeNull();
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -771,10 +1155,10 @@ describe("history", () => {
       ]);
 
       Keyboard.undo();
-      expect(API.getUndoStack().length).toBe(5);
+      expect(API.getUndoStack().length).toBe(4);
       expect(API.getRedoStack().length).toBe(1);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement?.elementId).toBe(h.elements[0].id);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
       expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -791,31 +1175,14 @@ describe("history", () => {
       mouse.clickAt(0, 0);
       mouse.clickAt(10, 10);
       mouse.clickAt(20, 20);
-      expect(API.getUndoStack().length).toBe(5);
+      expect(API.getUndoStack().length).toBe(4);
       expect(API.getRedoStack().length).toBe(1);
 
       Keyboard.undo();
-      expect(API.getUndoStack().length).toBe(4);
+      expect(API.getUndoStack().length).toBe(3);
       expect(API.getRedoStack().length).toBe(2);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement?.elementId).toBe(h.elements[0].id);
-      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
-      expect(h.elements).toEqual([
-        expect.objectContaining({
-          isDeleted: false,
-          points: [
-            [0, 0],
-            [10, 10],
-            [20, 0],
-          ],
-        }),
-      ]);
-
-      Keyboard.undo();
-      expect(API.getUndoStack().length).toBe(3);
-      expect(API.getRedoStack().length).toBe(3);
-      expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull(); // undo `open editor`
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
       expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -830,10 +1197,10 @@ describe("history", () => {
 
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(2);
-      expect(API.getRedoStack().length).toBe(4);
+      expect(API.getRedoStack().length).toBe(3);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull(); // undo `actionFinalize`
+      expect(h.state.selectedLinearElement?.isEditing).toBe(false); // undo `open editor`
+      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -845,12 +1212,29 @@ describe("history", () => {
         }),
       ]);
 
+      // Keyboard.undo();
+      // expect(API.getUndoStack().length).toBe(2);
+      // expect(API.getRedoStack().length).toBe(4);
+      // expect(assertSelectedElements(h.elements[0]));
+      // expect(h.state.selectedLinearElement?.isEditing).toBe(false);
+      // expect(h.state.selectedLinearElement).toBeNull(); // undo `actionFinalize`
+      // expect(h.elements).toEqual([
+      //   expect.objectContaining({
+      //     isDeleted: false,
+      //     points: [
+      //       [0, 0],
+      //       [10, 10],
+      //       [20, 0],
+      //     ],
+      //   }),
+      // ]);
+
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(1);
-      expect(API.getRedoStack().length).toBe(5);
+      expect(API.getRedoStack().length).toBe(4);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing).toBe(false);
+      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -863,9 +1247,8 @@ describe("history", () => {
 
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(0);
-      expect(API.getRedoStack().length).toBe(6);
+      expect(API.getRedoStack().length).toBe(5);
       expect(API.getSelectedElements().length).toBe(0);
-      expect(h.state.editingLinearElement).toBeNull();
       expect(h.state.selectedLinearElement).toBeNull();
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -879,10 +1262,10 @@ describe("history", () => {
 
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(1);
-      expect(API.getRedoStack().length).toBe(5);
+      expect(API.getRedoStack().length).toBe(4);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing).toBe(false);
+      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -893,12 +1276,29 @@ describe("history", () => {
         }),
       ]);
 
+      // Keyboard.redo();
+      // expect(API.getUndoStack().length).toBe(2);
+      // expect(API.getRedoStack().length).toBe(3);
+      // expect(assertSelectedElements(h.elements[0]));
+      // expect(h.state.selectedLinearElement?.isEditing).toBe(false);
+      // expect(h.state.selectedLinearElement).toBeNull(); // undo `actionFinalize`
+      // expect(h.elements).toEqual([
+      //   expect.objectContaining({
+      //     isDeleted: false,
+      //     points: [
+      //       [0, 0],
+      //       [10, 10],
+      //       [20, 0],
+      //     ],
+      //   }),
+      // ]);
+
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(2);
-      expect(API.getRedoStack().length).toBe(4);
+      expect(API.getRedoStack().length).toBe(3);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull(); // undo `actionFinalize`
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false); // undo `open editor`
+      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -912,9 +1312,9 @@ describe("history", () => {
 
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(3);
-      expect(API.getRedoStack().length).toBe(3);
+      expect(API.getRedoStack().length).toBe(2);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull(); // undo `open editor`
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
       expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -929,26 +1329,9 @@ describe("history", () => {
 
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(4);
-      expect(API.getRedoStack().length).toBe(2);
-      expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement?.elementId).toBe(h.elements[0].id);
-      expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
-      expect(h.elements).toEqual([
-        expect.objectContaining({
-          isDeleted: false,
-          points: [
-            [0, 0],
-            [10, 10],
-            [20, 0],
-          ],
-        }),
-      ]);
-
-      Keyboard.redo();
-      expect(API.getUndoStack().length).toBe(5);
       expect(API.getRedoStack().length).toBe(1);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement?.elementId).toBe(h.elements[0].id);
+      expect(h.state.selectedLinearElement?.isEditing).toBe(true);
       expect(h.state.selectedLinearElement?.elementId).toBe(h.elements[0].id);
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -962,11 +1345,11 @@ describe("history", () => {
       ]);
 
       Keyboard.redo();
-      expect(API.getUndoStack().length).toBe(6);
+      expect(API.getUndoStack().length).toBe(5);
       expect(API.getRedoStack().length).toBe(0);
       expect(assertSelectedElements(h.elements[0]));
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
+      expect(h.state.selectedLinearElement).not.toBeNull();
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -1016,6 +1399,7 @@ describe("history", () => {
 
       togglePopover("Stroke");
       UI.clickOnTestId("color-red");
+      mouse.reset();
       mouse.down(40, -20);
       mouse.up(50, 10);
 
@@ -1055,7 +1439,7 @@ describe("history", () => {
         x: 100,
       });
 
-      h.elements = [rect1, rect2];
+      API.setElements([rect1, rect2]);
       mouse.select(rect1);
       assertSelectedElements([rect1, rect2]);
       expect(API.getUndoStack().length).toBe(1);
@@ -1140,8 +1524,8 @@ describe("history", () => {
       expect(h.elements).toEqual([
         expect.objectContaining({ id: rect1.id, isDeleted: false }),
         expect.objectContaining({ id: rect2.id, isDeleted: false }),
-        expect.objectContaining({ id: `${rect1.id}_copy`, isDeleted: true }),
-        expect.objectContaining({ id: `${rect2.id}_copy`, isDeleted: true }),
+        expect.objectContaining({ [ORIG_ID]: rect1.id, isDeleted: true }),
+        expect.objectContaining({ [ORIG_ID]: rect2.id, isDeleted: true }),
       ]);
       expect(h.state.editingGroupId).toBeNull();
       expect(h.state.selectedGroupIds).toEqual({ A: true });
@@ -1153,8 +1537,8 @@ describe("history", () => {
       expect(h.elements).toEqual([
         expect.objectContaining({ id: rect1.id, isDeleted: false }),
         expect.objectContaining({ id: rect2.id, isDeleted: false }),
-        expect.objectContaining({ id: `${rect1.id}_copy`, isDeleted: false }),
-        expect.objectContaining({ id: `${rect2.id}_copy`, isDeleted: false }),
+        expect.objectContaining({ [ORIG_ID]: rect1.id, isDeleted: false }),
+        expect.objectContaining({ [ORIG_ID]: rect2.id, isDeleted: false }),
       ]);
       expect(h.state.editingGroupId).toBeNull();
       expect(h.state.selectedGroupIds).not.toEqual(
@@ -1173,14 +1557,14 @@ describe("history", () => {
         expect.arrayContaining([
           expect.objectContaining({ id: rect1.id, isDeleted: false }),
           expect.objectContaining({ id: rect2.id, isDeleted: false }),
-          expect.objectContaining({ id: `${rect1.id}_copy`, isDeleted: true }),
-          expect.objectContaining({ id: `${rect2.id}_copy`, isDeleted: true }),
+          expect.objectContaining({ [ORIG_ID]: rect1.id, isDeleted: true }),
+          expect.objectContaining({ [ORIG_ID]: rect2.id, isDeleted: true }),
           expect.objectContaining({
-            id: `${rect1.id}_copy_copy`,
+            [ORIG_ID]: getCloneByOrigId(rect1.id)?.id,
             isDeleted: false,
           }),
           expect.objectContaining({
-            id: `${rect2.id}_copy_copy`,
+            [ORIG_ID]: getCloneByOrigId(rect2.id)?.id,
             isDeleted: false,
           }),
         ]),
@@ -1198,7 +1582,7 @@ describe("history", () => {
       const rect2 = UI.createElement("rectangle", { x: 20, y: 20 });
       const rect3 = UI.createElement("rectangle", { x: 40, y: 40 });
 
-      act(() => h.app.actionManager.executeAction(actionSendBackward));
+      API.executeAction(actionSendBackward);
 
       expect(API.getUndoStack().length).toBe(4);
       expect(API.getRedoStack().length).toBe(0);
@@ -1229,7 +1613,7 @@ describe("history", () => {
       expect(API.getRedoStack().length).toBe(0);
       assertSelectedElements([rect1, rect3]);
 
-      act(() => h.app.actionManager.executeAction(actionBringForward));
+      API.executeAction(actionBringForward);
 
       expect(API.getUndoStack().length).toBe(7);
       expect(API.getRedoStack().length).toBe(0);
@@ -1256,9 +1640,55 @@ describe("history", () => {
       ]);
     });
 
-    describe("should support bidirectional bindings", async () => {
-      let excalidrawAPI: ExcalidrawImperativeAPI;
+    it("should restore elements' order when a deleted element holds a restored index", async () => {
+      await render(<Excalidraw handleKeyboardGlobally={true} />);
 
+      const rectangle = (id: string, index: string) =>
+        API.createElement({
+          type: "rectangle",
+          id,
+          index: index as FractionalIndex,
+        });
+      const reindexed = (element: ExcalidrawElement, index: string) =>
+        newElementWith(element, { index: index as FractionalIndex });
+
+      const z = rectangle("z", "a1V");
+      const y = rectangle("y", "a2");
+      const a = rectangle("a", "a1G");
+      // takes the index `z` leaves, to keep once undone (deleted)
+      const b = rectangle("b", "a1V");
+      const c = rectangle("c", "a4");
+      const yBack = reindexed(y, "a0V");
+      const zForward = reindexed(z, "a2");
+
+      API.updateScene({
+        elements: [z, y],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      for (const elements of [
+        [yBack, z],
+        [yBack, a, b, zForward, c],
+        [yBack, reindexed(b, "a0Z"), a, reindexed(c, "a1l"), zForward],
+      ]) {
+        API.updateScene({
+          elements,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+        });
+      }
+      expect(API.getUndoStack().length).toBe(3);
+
+      Keyboard.undo();
+      Keyboard.undo();
+      Keyboard.undo();
+
+      expect(
+        h.elements
+          .filter((element) => !element.isDeleted)
+          .map((element) => element.id),
+      ).toEqual(["z", "y"]);
+    });
+
+    describe("should support bidirectional bindings", async () => {
       let rect1: ExcalidrawGenericElement;
       let rect2: ExcalidrawGenericElement;
       let text: ExcalidrawTextElement;
@@ -1287,24 +1717,15 @@ describe("history", () => {
       } as const;
 
       beforeEach(async () => {
-        const excalidrawAPIPromise =
-          resolvablePromise<ExcalidrawImperativeAPI>();
-
-        await render(
-          <Excalidraw
-            excalidrawAPI={(api) => excalidrawAPIPromise.resolve(api as any)}
-            handleKeyboardGlobally={true}
-          />,
-        );
-        excalidrawAPI = await excalidrawAPIPromise;
+        await render(<Excalidraw handleKeyboardGlobally={true} />);
 
         rect1 = API.createElement({ ...rect1Props });
         text = API.createElement({ ...textProps });
         rect2 = API.createElement({ ...rect2Props });
 
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [rect1, text, rect2],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // bind text1 to rect1
@@ -1325,21 +1746,22 @@ describe("history", () => {
 
         // bind arrow to rect1 and rect2
         UI.clickTool("arrow");
-        mouse.down(0, 0);
-        mouse.up(100, 0);
+        mouse.down(3, 0);
+        mouse.moveTo(50, 0);
+        mouse.up(47, 0);
 
         arrow = h.elements[3] as ExcalidrawLinearElement;
 
         expect(API.getUndoStack().length).toBe(5);
         expect(arrow.startBinding).toEqual({
           elementId: rect1.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([1, 0.5001]),
+          mode: "orbit",
         });
         expect(arrow.endBinding).toEqual({
           elementId: rect2.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([0.5001, 0.5001]),
+          mode: "orbit",
         });
         expect(rect1.boundElements).toStrictEqual([
           { id: text.id, type: "text" },
@@ -1356,13 +1778,13 @@ describe("history", () => {
         expect(API.getRedoStack().length).toBe(1);
         expect(arrow.startBinding).toEqual({
           elementId: rect1.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([1, 0.5001]),
+          mode: "orbit",
         });
         expect(arrow.endBinding).toEqual({
           elementId: rect2.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([0.5001, 0.5001]),
+          mode: "orbit",
         });
         expect(h.elements).toEqual([
           expect.objectContaining({
@@ -1379,13 +1801,13 @@ describe("history", () => {
         expect(API.getRedoStack().length).toBe(0);
         expect(arrow.startBinding).toEqual({
           elementId: rect1.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([1, 0.5001]),
+          mode: "orbit",
         });
         expect(arrow.endBinding).toEqual({
           elementId: rect2.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([0.5001, 0.5001]),
+          mode: "orbit",
         });
         expect(h.elements).toEqual([
           expect.objectContaining({
@@ -1410,13 +1832,13 @@ describe("history", () => {
         expect(API.getRedoStack().length).toBe(0);
         expect(arrow.startBinding).toEqual({
           elementId: rect1.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([1, 0.5001]),
+          mode: "orbit",
         });
         expect(arrow.endBinding).toEqual({
           elementId: rect2.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([0.5001, 0.5001]),
+          mode: "orbit",
         });
         expect(h.elements).toEqual([
           expect.objectContaining({
@@ -1433,13 +1855,13 @@ describe("history", () => {
         expect(API.getRedoStack().length).toBe(1);
         expect(arrow.startBinding).toEqual({
           elementId: rect1.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([1, 0.5001]),
+          mode: "orbit",
         });
         expect(arrow.endBinding).toEqual({
           elementId: rect2.id,
-          focus: expect.toBeNonNaNNumber(),
-          gap: expect.toBeNonNaNNumber(),
+          fixedPoint: expect.arrayContaining([0.5001, 0.5001]),
+          mode: "orbit",
         });
         expect(h.elements).toEqual([
           expect.objectContaining({
@@ -1467,37 +1889,45 @@ describe("history", () => {
 
         expect(API.getUndoStack().length).toBe(0);
         expect(API.getRedoStack().length).toBe(5);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [],
-            isDeleted: true,
-          }),
-          expect.objectContaining({
-            id: text.id,
-            containerId: null,
-            isDeleted: true,
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [],
-            isDeleted: true,
-          }),
-          expect.objectContaining({
-            id: arrow.id,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: true,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [],
+              isDeleted: true,
+            }),
+            expect.objectContaining({
+              id: text.id,
+              containerId: null,
+              isDeleted: true,
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [],
+              isDeleted: true,
+            }),
+            expect.objectContaining({
+              id: arrow.id,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: true,
+            }),
+          ]),
+        );
 
         Keyboard.redo();
         Keyboard.redo();
@@ -1507,40 +1937,48 @@ describe("history", () => {
 
         expect(API.getUndoStack().length).toBe(5);
         expect(API.getRedoStack().length).toBe(0);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [
-              { id: text.id, type: "text" },
-              { id: arrow.id, type: "arrow" },
-            ],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: text.id,
-            containerId: rect1.id,
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrow.id, type: "arrow" }],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: arrow.id,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: false,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: expect.arrayContaining([
+                { id: text.id, type: "text" },
+                { id: arrow.id, type: "arrow" },
+              ]),
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: text.id,
+              containerId: rect1.id,
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrow.id, type: "arrow" }],
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: arrow.id,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: false,
+            }),
+          ]),
+        );
       });
 
       it("should unbind rectangle from arrow on deletion and rebind on undo", async () => {
@@ -1548,74 +1986,87 @@ describe("history", () => {
         Keyboard.keyPress(KEYS.DELETE);
         expect(API.getUndoStack().length).toBe(7);
         expect(API.getRedoStack().length).toBe(0);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [
-              { id: text.id, type: "text" },
-              { id: arrow.id, type: "arrow" },
-            ],
-            isDeleted: true,
-          }),
-          expect.objectContaining({
-            id: text.id,
-            containerId: rect1.id,
-            isDeleted: true,
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrow.id, type: "arrow" }],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: arrow.id,
-            startBinding: null,
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: false,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [
+                { id: text.id, type: "text" },
+                { id: arrow.id, type: "arrow" },
+              ],
+              isDeleted: true,
+            }),
+            expect.objectContaining({
+              id: text.id,
+              containerId: rect1.id,
+              isDeleted: true,
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrow.id, type: "arrow" }],
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: arrow.id,
+              startBinding: null,
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: false,
+            }),
+          ]),
+        );
 
         Keyboard.undo();
         expect(API.getUndoStack().length).toBe(6);
         expect(API.getRedoStack().length).toBe(1);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [
-              { id: arrow.id, type: "arrow" },
-              { id: text.id, type: "text" }, // order has now changed!
-            ],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: text.id,
-            containerId: rect1.id,
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrow.id, type: "arrow" }],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: arrow.id,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: false,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: expect.arrayContaining([
+                { id: arrow.id, type: "arrow" },
+                { id: text.id, type: "text" }, // order has now changed!
+              ]),
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: text.id,
+              containerId: rect1.id,
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrow.id, type: "arrow" }],
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: arrow.id,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: false,
+            }),
+          ]),
+        );
       });
 
       it("should unbind rectangles from arrow on deletion and rebind on undo", async () => {
@@ -1653,40 +2104,48 @@ describe("history", () => {
         Keyboard.undo();
         expect(API.getUndoStack().length).toBe(7);
         expect(API.getRedoStack().length).toBe(1);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [
-              { id: arrow.id, type: "arrow" },
-              { id: text.id, type: "text" }, // order has now changed!
-            ],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: text.id,
-            containerId: rect1.id,
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrow.id, type: "arrow" }],
-            isDeleted: false,
-          }),
-          expect.objectContaining({
-            id: arrow.id,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: false,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: expect.arrayContaining([
+                { id: arrow.id, type: "arrow" },
+                { id: text.id, type: "text" }, // order has now changed!
+              ]),
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: text.id,
+              containerId: rect1.id,
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrow.id, type: "arrow" }],
+              isDeleted: false,
+            }),
+            expect.objectContaining({
+              id: arrow.id,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: false,
+            }),
+          ]),
+        );
       });
     });
 
@@ -1699,8 +2158,8 @@ describe("history", () => {
         />,
       );
 
-      const undoAction = createUndoAction(h.history, h.store);
-      const redoAction = createRedoAction(h.history, h.store);
+      const undoAction = createUndoAction(h.history);
+      const redoAction = createRedoAction(h.history);
 
       await waitFor(() => {
         expect(h.elements).toEqual([expect.objectContaining({ id: "A" })]);
@@ -1725,14 +2184,14 @@ describe("history", () => {
       expect(undoButton).not.toBeDisabled();
       expect(redoButton).toBeDisabled();
 
-      act(() => h.app.actionManager.executeAction(undoAction));
+      API.executeAction(undoAction);
 
       expect(h.history.isUndoStackEmpty).toBeTruthy();
       expect(h.history.isRedoStackEmpty).toBeFalsy();
       expect(undoButton).toBeDisabled();
       expect(redoButton).not.toBeDisabled();
 
-      act(() => h.app.actionManager.executeAction(redoAction));
+      API.executeAction(redoAction);
 
       expect(h.history.isUndoStackEmpty).toBeFalsy();
       expect(h.history.isRedoStackEmpty).toBeTruthy();
@@ -1749,7 +2208,7 @@ describe("history", () => {
         />,
       );
 
-      const undoAction = createUndoAction(h.history, h.store);
+      const undoAction = createUndoAction(h.history);
 
       await waitFor(() => {
         expect(h.elements).toEqual([expect.objectContaining({ id: "A" })]);
@@ -1774,13 +2233,13 @@ describe("history", () => {
       expect(queryByTestId(container, "button-undo")).not.toBeDisabled();
       expect(queryByTestId(container, "button-redo")).toBeDisabled();
 
-      act(() => h.app.actionManager.executeAction(actionToggleViewMode));
+      API.executeAction(actionToggleViewMode);
       expect(h.state.viewModeEnabled).toBe(true);
 
       expect(queryByTestId(container, "button-undo")).toBeNull();
       expect(queryByTestId(container, "button-redo")).toBeNull();
 
-      act(() => h.app.actionManager.executeAction(actionToggleViewMode));
+      API.executeAction(actionToggleViewMode);
       expect(h.state.viewModeEnabled).toBe(false);
 
       await waitFor(() => {
@@ -1791,20 +2250,20 @@ describe("history", () => {
       // testing redo button
       // -----------------------------------------------------------------------
 
-      act(() => h.app.actionManager.executeAction(undoAction));
+      API.executeAction(undoAction);
 
       expect(h.history.isUndoStackEmpty).toBeTruthy();
       expect(h.history.isRedoStackEmpty).toBeFalsy();
       expect(queryByTestId(container, "button-undo")).toBeDisabled();
       expect(queryByTestId(container, "button-redo")).not.toBeDisabled();
 
-      act(() => h.app.actionManager.executeAction(actionToggleViewMode));
+      API.executeAction(actionToggleViewMode);
       expect(h.state.viewModeEnabled).toBe(true);
 
       expect(queryByTestId(container, "button-undo")).toBeNull();
       expect(queryByTestId(container, "button-redo")).toBeNull();
 
-      act(() => h.app.actionManager.executeAction(actionToggleViewMode));
+      API.executeAction(actionToggleViewMode);
       expect(h.state.viewModeEnabled).toBe(false);
 
       expect(h.history.isUndoStackEmpty).toBeTruthy();
@@ -1815,8 +2274,6 @@ describe("history", () => {
   });
 
   describe("multiplayer undo/redo", () => {
-    let excalidrawAPI: ExcalidrawImperativeAPI;
-
     // Util to check that we end up in the same state after series of undo / redo
     function runTwice(callback: () => void) {
       for (let i = 0; i < 2; i++) {
@@ -1825,15 +2282,9 @@ describe("history", () => {
     }
 
     beforeEach(async () => {
-      const excalidrawAPIPromise = resolvablePromise<ExcalidrawImperativeAPI>();
       await render(
-        <Excalidraw
-          excalidrawAPI={(api) => excalidrawAPIPromise.resolve(api as any)}
-          handleKeyboardGlobally={true}
-          isCollaborating={true}
-        />,
+        <Excalidraw handleKeyboardGlobally={true} isCollaborating={true} />,
       );
-      excalidrawAPI = await excalidrawAPIPromise;
     });
 
     it("should not override remote changes on different elements", async () => {
@@ -1848,7 +2299,7 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           ...h.elements,
           API.createElement({
@@ -1856,7 +2307,7 @@ describe("history", () => {
             strokeColor: blue,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -1888,13 +2339,13 @@ describe("history", () => {
       expect(API.getUndoStack().length).toBe(2);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             strokeColor: yellow,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -1936,13 +2387,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             backgroundColor: yellow,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       // At this point our entry gets updated from `red` -> `blue` into `red` -> `yellow`
@@ -1952,13 +2403,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             backgroundColor: violet,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       // At this point our (inversed) entry gets updated from `red` -> `yellow` into `violet` -> `yellow`
@@ -1978,6 +2429,108 @@ describe("history", () => {
       ]);
     });
 
+    it("should redraw arrows on undo", () => {
+      const rect = API.createElement({
+        type: "rectangle",
+        id: "KPrBI4g_v9qUB1XxYLgSz",
+        x: 873,
+        y: 212,
+        width: 157,
+        height: 126,
+      });
+      const diamond = API.createElement({
+        id: "u2JGnnmoJ0VATV4vCNJE5",
+        type: "diamond",
+        x: 1152,
+        y: 516,
+        width: 124,
+        height: 129,
+      });
+      const arrow = API.createElement({
+        type: "arrow",
+        id: "6Rm4g567UQM4WjLwej2Vc",
+        elbowed: true,
+      });
+
+      API.updateScene({
+        elements: [rect, diamond],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      // Connect the arrow
+      API.updateScene({
+        elements: [
+          {
+            ...rect,
+            boundElements: [
+              {
+                id: "6Rm4g567UQM4WjLwej2Vc",
+                type: "arrow",
+              },
+            ],
+          },
+          {
+            ...diamond,
+            boundElements: [
+              {
+                id: "6Rm4g567UQM4WjLwej2Vc",
+                type: "arrow",
+              },
+            ],
+          },
+          {
+            ...arrow,
+            x: 1035,
+            y: 274.9,
+            width: 178.9000000000001,
+            height: 236.10000000000002,
+            points: [
+              pointFrom(0, 0),
+              pointFrom(178.9000000000001, 0),
+              pointFrom(178.9000000000001, 236.10000000000002),
+            ],
+            startBinding: {
+              elementId: "KPrBI4g_v9qUB1XxYLgSz",
+              fixedPoint: [1.0318471337579618, 0.49920634920634904],
+              mode: "orbit",
+            } as FixedPointBinding,
+            endBinding: {
+              elementId: "u2JGnnmoJ0VATV4vCNJE5",
+              fixedPoint: [0.4991935483870975, -0.03875193720914723],
+              mode: "orbit",
+            } as FixedPointBinding,
+          },
+        ],
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      });
+
+      Keyboard.undo();
+
+      API.updateScene({
+        elements: h.elements.map((el) =>
+          el.id === "KPrBI4g_v9qUB1XxYLgSz"
+            ? {
+                ...el,
+                x: 600,
+                y: 0,
+              }
+            : el,
+        ),
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+
+      Keyboard.undo();
+
+      const modifiedArrow = h.elements.filter(
+        (el) => el.type === "arrow",
+      )[0] as ExcalidrawElbowArrowElement;
+      expect(modifiedArrow.points).toCloselyEqualPoints([
+        [0, 0],
+        [178.9, 0],
+        [178.9, 236.1],
+      ]);
+    });
+
     // TODO: #7348 ideally we should not override, but since the order of groupIds matters, right now we cannot ensure that with postprocssed groupIds the order will be consistent after series or undos/redos, we don't postprocess them at all
     //       in other words, if we would postprocess groupIds, the groupIds order on "redo" below would be ["B", "A"] instead of ["A", "B"]
     it("should override remotely added groups on undo, but restore them on redo", async () => {
@@ -1985,32 +2538,32 @@ describe("history", () => {
       const rect2 = API.createElement({ type: "rectangle" });
 
       // Initialize scene
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [rect1, rect2],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       // Simulate local update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], { groupIds: ["A"] }),
           newElementWith(h.elements[1], { groupIds: ["A"] }),
         ],
-        storeAction: StoreAction.CAPTURE,
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       });
 
       const rect3 = API.createElement({ type: "rectangle", groupIds: ["B"] });
       const rect4 = API.createElement({ type: "rectangle", groupIds: ["B"] });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], { groupIds: ["A", "B"] }),
           newElementWith(h.elements[1], { groupIds: ["A", "B"] }),
           rect3,
           rect4,
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2044,25 +2597,24 @@ describe("history", () => {
       Keyboard.keyPress(KEYS.ENTER);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0] as ExcalidrawLinearElement, {
             points: [
-              [0, 0],
-              [5, 5],
-              [10, 10],
-              [15, 15],
-              [20, 20],
-            ],
+              pointFrom(0, 0),
+              pointFrom(5, 5),
+              pointFrom(10, 10),
+              pointFrom(15, 15),
+              pointFrom(20, 20),
+            ] as LocalPoint[],
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
-      Keyboard.undo(); // undo `actionFinalize`
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(1);
-      expect(API.getRedoStack().length).toBe(2);
+      expect(API.getRedoStack().length).toBe(1);
       expect(h.elements).toEqual([
         expect.objectContaining({
           points: [
@@ -2076,7 +2628,7 @@ describe("history", () => {
 
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(0);
-      expect(API.getRedoStack().length).toBe(3);
+      expect(API.getRedoStack().length).toBe(2);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: true,
@@ -2089,7 +2641,7 @@ describe("history", () => {
 
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(1);
-      expect(API.getRedoStack().length).toBe(2);
+      expect(API.getRedoStack().length).toBe(1);
       expect(h.elements).toEqual([
         expect.objectContaining({
           isDeleted: false,
@@ -2102,21 +2654,6 @@ describe("history", () => {
 
       Keyboard.redo();
       expect(API.getUndoStack().length).toBe(2);
-      expect(API.getRedoStack().length).toBe(1);
-      expect(h.elements).toEqual([
-        expect.objectContaining({
-          points: [
-            [0, 0],
-            [5, 5],
-            [10, 10],
-            [15, 15],
-            [20, 20],
-          ],
-        }),
-      ]);
-
-      Keyboard.redo(); // redo `actionFinalize`
-      expect(API.getUndoStack().length).toBe(3);
       expect(API.getRedoStack().length).toBe(0);
       expect(h.elements).toEqual([
         expect.objectContaining({
@@ -2144,14 +2681,14 @@ describe("history", () => {
       ]);
 
       // Simulate remote update & restore
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             backgroundColor: yellow,
             isDeleted: false, // undeletion might happen due to concurrency between clients
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       expect(API.getSelectedElements()).toEqual([]);
@@ -2221,14 +2758,14 @@ describe("history", () => {
       ]);
 
       // Simulate remote update & deletion
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             backgroundColor: yellow,
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       expect(h.elements).toEqual([
@@ -2280,7 +2817,7 @@ describe("history", () => {
       expect(API.getUndoStack().length).toBe(5);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           h.elements[0],
           newElementWith(h.elements[1], {
@@ -2290,7 +2827,7 @@ describe("history", () => {
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2345,7 +2882,7 @@ describe("history", () => {
       const rect2 = API.createElement({ type: "rectangle", x: 20, y: 20 });
       const rect3 = API.createElement({ type: "rectangle", x: 30, y: 30 });
 
-      h.elements = [rect1, rect2, rect3];
+      API.setElements([rect1, rect2, rect3]);
       mouse.select(rect1);
       mouse.select([rect2, rect3]);
 
@@ -2356,7 +2893,7 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           h.elements[0],
           newElementWith(h.elements[1], {
@@ -2366,7 +2903,7 @@ describe("history", () => {
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2395,7 +2932,7 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           h.elements[0],
           newElementWith(h.elements[1], {
@@ -2405,7 +2942,7 @@ describe("history", () => {
             isDeleted: false,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.redo();
@@ -2449,9 +2986,9 @@ describe("history", () => {
       });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [rect1, rect2],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.withModifierKeys({ ctrl: true }, () => {
@@ -2459,9 +2996,9 @@ describe("history", () => {
       });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [h.elements[0], h.elements[1], rect3, rect4],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.withModifierKeys({ ctrl: true }, () => {
@@ -2473,7 +3010,7 @@ describe("history", () => {
       expect(h.state.selectedGroupIds).toEqual({ A: true, B: true });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             isDeleted: true,
@@ -2482,7 +3019,7 @@ describe("history", () => {
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2498,7 +3035,7 @@ describe("history", () => {
       Keyboard.undo();
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             isDeleted: false,
@@ -2507,7 +3044,7 @@ describe("history", () => {
             isDeleted: false,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.redo();
@@ -2516,9 +3053,9 @@ describe("history", () => {
       expect(h.state.selectedGroupIds).toEqual({ A: true });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [h.elements[0], h.elements[1], rect3, rect4],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.redo();
@@ -2539,7 +3076,7 @@ describe("history", () => {
         x: 100,
       });
 
-      h.elements = [rect1, rect2];
+      API.setElements([rect1, rect2]);
       mouse.select(rect1);
 
       // inside the editing group
@@ -2555,7 +3092,7 @@ describe("history", () => {
       expect(h.state.editingGroupId).toBeNull();
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             isDeleted: true,
@@ -2564,7 +3101,7 @@ describe("history", () => {
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2578,14 +3115,14 @@ describe("history", () => {
       expect(h.state.editingGroupId).toBeNull();
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             isDeleted: false,
           }),
           h.elements[1],
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2597,6 +3134,82 @@ describe("history", () => {
       expect(API.getUndoStack().length).toBe(3);
       expect(API.getRedoStack().length).toBe(0);
       expect(h.state.editingGroupId).toBeNull();
+    });
+
+    // TODO mark with "noncritical" tag once we migrate to vitest 4
+    it.skip("should support undo and redo when escape unwinds nested group editing", async () => {
+      const rectA = API.createElement({
+        type: "rectangle",
+        groupIds: ["inner", "outer"],
+        x: 0,
+      });
+      const rectB = API.createElement({
+        type: "rectangle",
+        groupIds: ["outer"],
+        x: 100,
+      });
+      const rectC = API.createElement({
+        type: "rectangle",
+        groupIds: ["inner", "outer"],
+        x: 200,
+      });
+
+      API.setElements([rectA, rectB, rectC]);
+      mouse.select(rectA);
+      mouse.doubleClickOn(rectA);
+      mouse.doubleClickOn(rectA);
+
+      assertSelectedElements([rectA]);
+      expect(h.state.editingGroupId).toBe("inner");
+      expect(API.getUndoStack().length).toBe(3);
+      expect(API.getRedoStack().length).toBe(0);
+
+      Keyboard.keyPress(KEYS.ESCAPE);
+      assertSelectedElements([rectA, rectC]);
+      expect(h.state.editingGroupId).toBe("outer");
+      expect(API.getUndoStack().length).toBe(4);
+      expect(API.getRedoStack().length).toBe(0);
+
+      Keyboard.keyPress(KEYS.ESCAPE);
+      assertSelectedElements([rectA, rectB, rectC]);
+      expect(h.state.editingGroupId).toBeNull();
+      expect(h.state.selectedGroupIds).toEqual({ outer: true });
+      expect(API.getUndoStack().length).toBe(5);
+      expect(API.getRedoStack().length).toBe(0);
+
+      Keyboard.keyPress(KEYS.ESCAPE);
+      expect(API.getSelectedElements()).toEqual([]);
+      expect(h.state.editingGroupId).toBeNull();
+      expect(h.state.selectedGroupIds).toEqual({});
+      expect(API.getUndoStack().length).toBe(6);
+      expect(API.getRedoStack().length).toBe(0);
+
+      Keyboard.undo();
+      assertSelectedElements([rectA, rectB, rectC]);
+      expect(h.state.editingGroupId).toBeNull();
+      expect(h.state.selectedGroupIds).toEqual({ outer: true });
+
+      Keyboard.undo();
+      assertSelectedElements([rectA, rectC]);
+      expect(h.state.editingGroupId).toBe("outer");
+
+      Keyboard.undo();
+      assertSelectedElements([rectA]);
+      expect(h.state.editingGroupId).toBe("inner");
+
+      Keyboard.redo();
+      assertSelectedElements([rectA, rectC]);
+      expect(h.state.editingGroupId).toBe("outer");
+
+      Keyboard.redo();
+      assertSelectedElements([rectA, rectB, rectC]);
+      expect(h.state.editingGroupId).toBeNull();
+      expect(h.state.selectedGroupIds).toEqual({ outer: true });
+
+      Keyboard.redo();
+      expect(API.getSelectedElements()).toEqual([]);
+      expect(h.state.editingGroupId).toBeNull();
+      expect(h.state.selectedGroupIds).toEqual({});
     });
 
     it("should iterate through the history when selected or editing linear element was remotely deleted", async () => {
@@ -2616,32 +3229,31 @@ describe("history", () => {
       // leave editor
       Keyboard.keyPress(KEYS.ESCAPE);
 
-      expect(API.getUndoStack().length).toBe(4);
+      expect(API.getUndoStack().length).toBe(3);
       expect(API.getRedoStack().length).toBe(0);
-      expect(h.state.editingLinearElement).toBeNull();
-      expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement).not.toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing).toBe(false);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[0], {
             isDeleted: true,
           }),
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
       expect(API.getUndoStack().length).toBe(0);
-      expect(API.getRedoStack().length).toBe(4);
-      expect(h.state.editingLinearElement).toBeNull();
+      expect(API.getRedoStack().length).toBe(3);
       expect(h.state.selectedLinearElement).toBeNull();
 
       Keyboard.redo();
-      expect(API.getUndoStack().length).toBe(4);
+      expect(API.getUndoStack().length).toBe(3);
       expect(API.getRedoStack().length).toBe(0);
-      expect(h.state.editingLinearElement).toBeNull();
       expect(h.state.selectedLinearElement).toBeNull();
+      expect(h.state.selectedLinearElement?.isEditing ?? false).toBe(false);
     });
 
     it("should iterate through the history when z-index changes do not produce visible change and we synced changed indices", async () => {
@@ -2649,11 +3261,11 @@ describe("history", () => {
       const rect2 = API.createElement({ type: "rectangle", x: 20, y: 20 }); // b "a1"
       const rect3 = API.createElement({ type: "rectangle", x: 30, y: 30 }); // c "a2"
 
-      h.elements = [rect1, rect2, rect3];
+      API.setElements([rect1, rect2, rect3]);
 
       mouse.select(rect2);
 
-      act(() => h.app.actionManager.executeAction(actionSendToBack));
+      API.executeAction(actionSendToBack);
 
       expect(API.getUndoStack().length).toBe(2);
       expect(API.getRedoStack().length).toBe(0);
@@ -2665,13 +3277,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[2], { index: "Zy" as FractionalIndex }),
           h.elements[0],
           h.elements[1],
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       expect(API.getUndoStack().length).toBe(2);
@@ -2704,13 +3316,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           newElementWith(h.elements[2], { index: "Zx" as FractionalIndex }),
           h.elements[0],
           h.elements[1],
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       expect(API.getUndoStack().length).toBe(2);
@@ -2739,11 +3351,11 @@ describe("history", () => {
       const rect2 = API.createElement({ type: "rectangle", x: 20, y: 20 });
       const rect3 = API.createElement({ type: "rectangle", x: 30, y: 30 });
 
-      h.elements = [rect1, rect2, rect3];
+      API.setElements([rect1, rect2, rect3]);
 
       mouse.select(rect2);
 
-      act(() => h.app.actionManager.executeAction(actionSendToBack));
+      API.executeAction(actionSendToBack);
 
       expect(API.getUndoStack().length).toBe(2);
       expect(API.getRedoStack().length).toBe(0);
@@ -2755,13 +3367,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update (fixes all invalid z-indices)
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           h.elements[2], // rect3
           h.elements[0], // rect2
           h.elements[1], // rect1
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2785,13 +3397,13 @@ describe("history", () => {
       ]);
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [
           h.elements[1], // rect2
           h.elements[0], // rect3
           h.elements[2], // rect1
         ],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       Keyboard.undo();
@@ -2819,9 +3431,9 @@ describe("history", () => {
       const rect = API.createElement({ ...rectProps });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [...h.elements, rect],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       mouse.moveTo(60, 60);
@@ -2871,9 +3483,9 @@ describe("history", () => {
       const rect3 = API.createElement({ ...rect3Props });
 
       // // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [...h.elements, rect3],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       mouse.moveTo(100, 100);
@@ -2961,9 +3573,9 @@ describe("history", () => {
       const rect3 = API.createElement({ ...rect3Props });
 
       // Simulate remote update
-      excalidrawAPI.updateScene({
+      API.updateScene({
         elements: [...h.elements, rect3],
-        storeAction: StoreAction.UPDATE,
+        captureUpdate: CaptureUpdateAction.NEVER,
       });
 
       mouse.moveTo(100, 100);
@@ -3138,13 +3750,13 @@ describe("history", () => {
 
       it("should rebind bindings when both are updated through the history and there no conflicting updates in the meantime", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container, text],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3153,7 +3765,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
@@ -3173,7 +3785,7 @@ describe("history", () => {
         ]);
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               // no conflicting updates
@@ -3184,7 +3796,7 @@ describe("history", () => {
               x: h.elements[1].x + 10,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3225,13 +3837,13 @@ describe("history", () => {
       // TODO: #7348 we do rebind now, when we have bi-directional binding in history, to eliminate potential data-integrity issues, but we should consider not rebinding in the future
       it("should rebind bindings when both are updated through the history and the container got bound to a different text in the meantime", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container, text],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3240,7 +3852,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
@@ -3266,7 +3878,7 @@ describe("history", () => {
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: remoteText.id, type: "text" }],
@@ -3274,7 +3886,7 @@ describe("history", () => {
             remoteText,
             h.elements[1],
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3328,13 +3940,13 @@ describe("history", () => {
       // TODO: #7348 we do rebind now, when we have bi-directional binding in history, to eliminate potential data-integrity issues, but we should consider not rebinding in the future
       it("should rebind bindings when both are updated through the history and the text got bound to a different container in the meantime", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container, text],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3343,7 +3955,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
@@ -3370,7 +3982,7 @@ describe("history", () => {
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             h.elements[0],
             newElementWith(remoteContainer, {
@@ -3380,7 +3992,7 @@ describe("history", () => {
               containerId: remoteContainer.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3436,20 +4048,20 @@ describe("history", () => {
 
       it("should rebind remotely added bound text when it's container is added through the history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
             }),
             newElementWith(text, { containerId: container.id }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3497,20 +4109,20 @@ describe("history", () => {
 
       it("should rebind remotely added container when it's bound text is added through the history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [text],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(container, {
               boundElements: [{ id: text.id, type: "text" }],
             }),
             newElementWith(text, { containerId: container.id }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3557,13 +4169,13 @@ describe("history", () => {
 
       it("should preserve latest remotely added binding and unbind previous one when the container is added through the history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3572,7 +4184,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         Keyboard.undo();
@@ -3599,7 +4211,7 @@ describe("history", () => {
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: remoteText.id, type: "text" }],
@@ -3609,7 +4221,7 @@ describe("history", () => {
             // rebinding the container with a new text element!
             remoteText,
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3645,7 +4257,7 @@ describe("history", () => {
             expect.objectContaining({
               id: container.id,
               boundElements: [{ id: remoteText.id, type: "text" }],
-              isDeleted: false, // isDeleted got remotely updated to false
+              isDeleted: false,
             }),
             expect.objectContaining({
               id: text.id,
@@ -3654,7 +4266,6 @@ describe("history", () => {
             }),
             expect.objectContaining({
               id: remoteText.id,
-              // unbound
               containerId: container.id,
               isDeleted: false,
             }),
@@ -3664,13 +4275,13 @@ describe("history", () => {
 
       it("should preserve latest remotely added binding and unbind previous one when the text is added through history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [text],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(container, {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3679,7 +4290,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         Keyboard.undo();
@@ -3706,7 +4317,7 @@ describe("history", () => {
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: remoteText.id, type: "text" }],
@@ -3716,7 +4327,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3770,13 +4381,13 @@ describe("history", () => {
 
       it("should unbind remotely deleted bound text from container when the container is added through the history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3786,7 +4397,7 @@ describe("history", () => {
               isDeleted: true,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3827,13 +4438,13 @@ describe("history", () => {
 
       it("should unbind remotely deleted container from bound text when the text is added through the history", async () => {
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [text],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(container, {
               boundElements: [{ id: text.id, type: "text" }],
@@ -3843,7 +4454,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -3884,34 +4495,34 @@ describe("history", () => {
 
       it("should redraw remotely added bound text when it's container is updated through the history", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [container],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               x: 200,
               y: 200,
-              angle: 90,
+              angle: 90 as Radians,
             }),
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               boundElements: [{ id: text.id, type: "text" }],
             }),
             newElementWith(text, { containerId: container.id }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         expect(h.elements).toEqual([
@@ -3945,8 +4556,8 @@ describe("history", () => {
           expect.objectContaining({
             ...textProps,
             // text element got redrawn!
-            x: 205,
-            y: 205,
+            x: 241.295259647664,
+            y: 247.59240920619527,
             angle: 90,
             id: text.id,
             containerId: container.id,
@@ -3989,8 +4600,8 @@ describe("history", () => {
           }),
           expect.objectContaining({
             ...textProps,
-            x: 205,
-            y: 205,
+            x: 241.295259647664,
+            y: 247.59240920619527,
             angle: 90,
             id: text.id,
             containerId: container.id,
@@ -4002,27 +4613,27 @@ describe("history", () => {
       // TODO: #7348 this leads to empty undo/redo and could be confusing - instead we might consider redrawing container based on the text dimensions
       it("should redraw bound text to match container dimensions when the bound text is updated through the history", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [text],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               x: 205,
               y: 205,
-              angle: 90,
+              angle: 90 as Radians,
             }),
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(container, {
               boundElements: [{ id: text.id, type: "text" }],
@@ -4031,7 +4642,7 @@ describe("history", () => {
               containerId: container.id,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         expect(API.getUndoStack().length).toBe(0);
@@ -4120,9 +4731,9 @@ describe("history", () => {
         rect2 = API.createElement({ ...rect2Props });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [rect1, rect2],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         mouse.reset();
@@ -4140,39 +4751,61 @@ describe("history", () => {
 
         // create start binding
         mouse.downAt(0, 0);
-        mouse.moveTo(0, 1);
-        mouse.moveTo(0, 0);
+        mouse.moveTo(0, 3);
+        mouse.moveTo(0, 3);
         mouse.up();
 
         // create end binding
         mouse.downAt(100, 0);
-        mouse.moveTo(100, 1);
-        mouse.moveTo(100, 0);
+        mouse.moveTo(100, 3);
+        mouse.moveTo(100, 3);
         mouse.up();
 
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: arrowId,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-          }),
-        ]);
+        expect(
+          (h.elements[2] as ExcalidrawElbowArrowElement).startBinding
+            ?.fixedPoint,
+        ).toEqual([1, 0.5001]);
+        expect(
+          (h.elements[2] as ExcalidrawElbowArrowElement).startBinding?.mode,
+        ).toBe("orbit");
+        expect(
+          (h.elements[2] as ExcalidrawElbowArrowElement).endBinding,
+        ).not.toEqual([1, 0.5001]);
+        expect(
+          (h.elements[2] as ExcalidrawElbowArrowElement).endBinding?.mode,
+        ).toBe("orbit");
+
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: arrowId,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+            }),
+          ]),
+        );
 
         Keyboard.undo(); // undo start binding
         Keyboard.undo(); // undo end binding
@@ -4192,7 +4825,7 @@ describe("history", () => {
         ]);
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               // no conflicting updates
@@ -4207,7 +4840,7 @@ describe("history", () => {
               x: h.elements[1].x + 50,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -4215,29 +4848,33 @@ describe("history", () => {
           Keyboard.redo();
           expect(API.getUndoStack().length).toBe(4);
           expect(API.getRedoStack().length).toBe(0);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [{ id: arrowId, type: "arrow" }],
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [{ id: arrowId, type: "arrow" }],
-            }),
-            expect.objectContaining({
-              id: arrowId,
-              startBinding: {
-                elementId: rect1.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              endBinding: {
-                elementId: rect2.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: expect.arrayContaining([
+                  { id: arrowId, type: "arrow" },
+                ]),
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [{ id: arrowId, type: "arrow" }],
+              }),
+              expect.objectContaining({
+                id: arrowId,
+                startBinding: expect.objectContaining({
+                  elementId: rect1.id,
+                  fixedPoint: [1, 0.5001],
+                  mode: "orbit",
+                }),
+                endBinding: expect.objectContaining({
+                  elementId: rect2.id,
+                  fixedPoint: [0, 0.5001],
+                  mode: "orbit",
+                }),
+              }),
+            ]),
+          );
 
           Keyboard.undo();
           Keyboard.undo();
@@ -4270,37 +4907,45 @@ describe("history", () => {
 
         // create start binding
         mouse.downAt(0, 0);
-        mouse.moveTo(0, 1);
-        mouse.upAt(0, 0);
+        mouse.moveTo(0, 3);
+        mouse.upAt(0, 3);
 
         // create end binding
         mouse.downAt(100, 0);
-        mouse.moveTo(100, 1);
-        mouse.upAt(100, 0);
+        mouse.moveTo(100, 3);
+        mouse.upAt(100, 3);
 
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: arrowId,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: arrowId,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+            }),
+          ]),
+        );
 
         Keyboard.undo();
         Keyboard.undo();
@@ -4327,16 +4972,20 @@ describe("history", () => {
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             h.elements[0],
             newElementWith(h.elements[1], { boundElements: [] }),
-            newElementWith(h.elements[2] as ExcalidrawLinearElement, {
-              endBinding: { elementId: remoteContainer.id, gap: 1, focus: 0 },
+            newElementWith(h.elements[2] as ExcalidrawElbowArrowElement, {
+              endBinding: {
+                elementId: remoteContainer.id,
+                fixedPoint: [0.5001, 1],
+                mode: "orbit",
+              },
             }),
             remoteContainer,
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -4344,76 +4993,88 @@ describe("history", () => {
           Keyboard.redo();
           expect(API.getUndoStack().length).toBe(4);
           expect(API.getRedoStack().length).toBe(0);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [{ id: arrowId, type: "arrow" }],
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [{ id: arrowId, type: "arrow" }],
-            }),
-            expect.objectContaining({
-              id: arrowId,
-              startBinding: {
-                elementId: rect1.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              // rebound with previous rectangle
-              endBinding: {
-                elementId: rect2.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-            }),
-            expect.objectContaining({
-              id: remoteContainer.id,
-              boundElements: [],
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: [{ id: arrowId, type: "arrow" }],
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [{ id: arrowId, type: "arrow" }],
+              }),
+              expect.objectContaining({
+                id: arrowId,
+                startBinding: expect.objectContaining({
+                  elementId: rect1.id,
+                  fixedPoint: [1, 0.5001],
+                  mode: "orbit",
+                }),
+                // rebound with previous rectangle
+                endBinding: expect.objectContaining({
+                  elementId: rect2.id,
+                  fixedPoint: [0, 0.5001],
+                  mode: "orbit",
+                }),
+              }),
+              expect.objectContaining({
+                id: remoteContainer.id,
+                boundElements: [],
+              }),
+            ]),
+          );
 
           Keyboard.undo();
           Keyboard.undo();
           expect(API.getUndoStack().length).toBe(2);
           expect(API.getRedoStack().length).toBe(2);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [],
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [],
-            }),
-            expect.objectContaining({
-              id: arrowId,
-              startBinding: null,
-              endBinding: {
-                // now we are back in the previous state!
-                elementId: remoteContainer.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-            }),
-            expect.objectContaining({
-              id: remoteContainer.id,
-              // leaving as bound until we can rebind arrows!
-              boundElements: [{ id: arrowId, type: "arrow" }],
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: [],
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [],
+              }),
+              expect.objectContaining({
+                id: arrowId,
+                startBinding: null,
+                endBinding: expect.objectContaining({
+                  // now we are back in the previous state!
+                  elementId: remoteContainer.id,
+                  fixedPoint: [0.5001, 1],
+                  mode: "orbit",
+                }),
+              }),
+              expect.objectContaining({
+                id: remoteContainer.id,
+                // leaving as bound until we can rebind arrows!
+                boundElements: [{ id: arrowId, type: "arrow" }],
+              }),
+            ]),
+          );
         });
       });
 
       it("should rebind remotely added arrow when it's bindable elements are added through the history", async () => {
         const arrow = API.createElement({
           type: "arrow",
-          startBinding: { elementId: rect1.id, gap: 1, focus: 0 },
-          endBinding: { elementId: rect2.id, gap: 1, focus: 0 },
+          startBinding: {
+            elementId: rect1.id,
+            fixedPoint: [1, 0.5],
+            mode: "orbit",
+          },
+          endBinding: {
+            elementId: rect2.id,
+            fixedPoint: [0.5, 1],
+            mode: "orbit",
+          },
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             arrow,
             newElementWith(h.elements[0], {
@@ -4423,7 +5084,7 @@ describe("history", () => {
               boundElements: [{ id: arrow.id, type: "arrow" }],
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
@@ -4451,33 +5112,41 @@ describe("history", () => {
           Keyboard.redo();
           expect(API.getUndoStack().length).toBe(1);
           expect(API.getRedoStack().length).toBe(0);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: arrow.id,
-              startBinding: {
-                // now we are back in the previous state!
-                elementId: rect1.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              endBinding: {
-                // now we are back in the previous state!
-                elementId: rect2.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-            }),
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [{ id: arrow.id, type: "arrow" }],
-              isDeleted: false,
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [{ id: arrow.id, type: "arrow" }],
-              isDeleted: false,
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: arrow.id,
+                startBinding: expect.objectContaining({
+                  // now we are back in the previous state!
+                  elementId: rect1.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                }),
+                endBinding: expect.objectContaining({
+                  // now we are back in the previous state!
+                  elementId: rect2.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                }),
+              }),
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: [{ id: arrow.id, type: "arrow" }],
+                isDeleted: false,
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [{ id: arrow.id, type: "arrow" }],
+                isDeleted: false,
+              }),
+            ]),
+          );
         });
       });
 
@@ -4488,17 +5157,25 @@ describe("history", () => {
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [arrow],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
-            newElementWith(h.elements[0] as ExcalidrawLinearElement, {
-              startBinding: { elementId: rect1.id, gap: 1, focus: 0 },
-              endBinding: { elementId: rect2.id, gap: 1, focus: 0 },
+            newElementWith(h.elements[0] as ExcalidrawElbowArrowElement, {
+              startBinding: {
+                elementId: rect1.id,
+                fixedPoint: [0.5, 1],
+                mode: "orbit",
+              },
+              endBinding: {
+                elementId: rect2.id,
+                fixedPoint: [1, 0.5],
+                mode: "orbit",
+              },
             }),
             newElementWith(rect1, {
               boundElements: [{ id: arrow.id, type: "arrow" }],
@@ -4507,119 +5184,132 @@ describe("history", () => {
               boundElements: [{ id: arrow.id, type: "arrow" }],
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         runTwice(() => {
           Keyboard.undo();
           expect(API.getUndoStack().length).toBe(0);
           expect(API.getRedoStack().length).toBe(1);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: arrow.id,
-              startBinding: {
-                elementId: rect1.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              endBinding: {
-                elementId: rect2.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              isDeleted: true,
-            }),
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [],
-              isDeleted: false,
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [],
-              isDeleted: false,
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: arrow.id,
+                startBinding: expect.objectContaining({
+                  elementId: rect1.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                }),
+                endBinding: expect.objectContaining({
+                  elementId: rect2.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                }),
+                isDeleted: true,
+              }),
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: [],
+                isDeleted: false,
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [],
+                isDeleted: false,
+              }),
+            ]),
+          );
 
           Keyboard.redo();
           expect(API.getUndoStack().length).toBe(1);
           expect(API.getRedoStack().length).toBe(0);
-          expect(h.elements).toEqual([
-            expect.objectContaining({
-              id: arrow.id,
-              startBinding: {
-                elementId: rect1.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              endBinding: {
-                elementId: rect2.id,
-                focus: expect.toBeNonNaNNumber(),
-                gap: expect.toBeNonNaNNumber(),
-              },
-              isDeleted: false,
-            }),
-            expect.objectContaining({
-              id: rect1.id,
-              boundElements: [{ id: arrow.id, type: "arrow" }],
-              isDeleted: false,
-            }),
-            expect.objectContaining({
-              id: rect2.id,
-              boundElements: [{ id: arrow.id, type: "arrow" }],
-              isDeleted: false,
-            }),
-          ]);
+          expect(h.elements).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                id: arrow.id,
+                startBinding: {
+                  elementId: rect1.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                },
+                endBinding: expect.objectContaining({
+                  elementId: rect2.id,
+                  fixedPoint: [
+                    expect.toBeNonNaNNumber(),
+                    expect.toBeNonNaNNumber(),
+                  ],
+                  mode: "orbit",
+                }),
+                isDeleted: false,
+              }),
+              expect.objectContaining({
+                id: rect1.id,
+                boundElements: [{ id: arrow.id, type: "arrow" }],
+                isDeleted: false,
+              }),
+              expect.objectContaining({
+                id: rect2.id,
+                boundElements: [{ id: arrow.id, type: "arrow" }],
+                isDeleted: false,
+              }),
+            ]),
+          );
         });
       });
-
-      it("should unbind remotely deleted bindable elements from arrow when the arrow is added through the history", async () => {});
 
       it("should update bound element points when rectangle was remotely moved and arrow is added back through the history", async () => {
         // bind arrow to rect1 and rect2
         UI.clickTool("arrow");
         mouse.down(0, 0);
-        mouse.up(100, 0);
+        mouse.moveTo(25, 0);
+        mouse.moveTo(47, 0);
+        mouse.up(47, 0);
 
         const arrowId = h.elements[2].id;
 
         Keyboard.undo();
+
         expect(API.getUndoStack().length).toBe(1);
         expect(API.getRedoStack().length).toBe(1);
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [],
-          }),
-          expect.objectContaining({ id: rect2.id, boundElements: [] }),
-          expect.objectContaining({
-            id: arrowId,
-            points: [
-              [0, 0],
-              [100, 0],
-            ],
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: true,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [],
+            }),
+            expect.objectContaining({ id: rect2.id, boundElements: [] }),
+            expect.objectContaining({
+              id: arrowId,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([1, 0.5001]),
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([0, 0.5001]),
+              }),
+              isDeleted: true,
+            }),
+          ]),
+        );
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             h.elements[0],
             newElementWith(h.elements[1], { x: 500, y: -500 }),
             h.elements[2],
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         Keyboard.redo();
@@ -4633,30 +5323,38 @@ describe("history", () => {
             roundToNearestHundred(points[1]),
           ]).toEqual([500, -400]);
         }
-        expect(h.elements).toEqual([
-          expect.objectContaining({
-            id: rect1.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: rect2.id,
-            boundElements: [{ id: arrowId, type: "arrow" }],
-          }),
-          expect.objectContaining({
-            id: arrowId,
-            startBinding: {
-              elementId: rect1.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            endBinding: {
-              elementId: rect2.id,
-              focus: expect.toBeNonNaNNumber(),
-              gap: expect.toBeNonNaNNumber(),
-            },
-            isDeleted: false,
-          }),
-        ]);
+        expect(h.elements).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: rect1.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: rect2.id,
+              boundElements: [{ id: arrowId, type: "arrow" }],
+            }),
+            expect.objectContaining({
+              id: arrowId,
+              startBinding: expect.objectContaining({
+                elementId: rect1.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              endBinding: expect.objectContaining({
+                elementId: rect2.id,
+                fixedPoint: expect.arrayContaining([
+                  expect.toBeNonNaNNumber(),
+                  expect.toBeNonNaNNumber(),
+                ]),
+                mode: "orbit",
+              }),
+              isDeleted: false,
+            }),
+          ]),
+        );
       });
     });
 
@@ -4685,26 +5383,26 @@ describe("history", () => {
 
       it("should not rebind frame child with frame when frame was remotely deleted and frame child is added back through the history ", async () => {
         // Initialize the scene
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [frame],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [rect, h.elements[0]],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         // Simulate local update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             newElementWith(h.elements[0], {
               frameId: frame.id,
             }),
             h.elements[1],
           ],
-          storeAction: StoreAction.CAPTURE,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
         });
 
         Keyboard.undo();
@@ -4741,14 +5439,14 @@ describe("history", () => {
         Keyboard.undo();
 
         // Simulate remote update
-        excalidrawAPI.updateScene({
+        API.updateScene({
           elements: [
             h.elements[0],
             newElementWith(h.elements[1], {
               isDeleted: true,
             }),
           ],
-          storeAction: StoreAction.UPDATE,
+          captureUpdate: CaptureUpdateAction.NEVER,
         });
 
         Keyboard.redo();

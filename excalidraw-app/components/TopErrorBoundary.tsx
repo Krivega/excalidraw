@@ -1,7 +1,7 @@
+import Trans from "@excalidraw/excalidraw/components/Trans";
+import { t } from "@excalidraw/excalidraw/i18n";
 import * as Sentry from "@sentry/browser";
 import React from "react";
-import Trans from "../../packages/excalidraw/components/Trans";
-import { t } from "../../packages/excalidraw/i18n";
 
 interface TopErrorBoundaryState {
   hasError: boolean;
@@ -80,9 +80,7 @@ export class TopErrorBoundary extends React.Component<
             <Trans
               i18nKey="errorSplash.headingMain"
               button={(el) => (
-                <button onClick={() => window.location.reload()}>
-                  {el as React.ReactElement}
-                </button>
+                <button onClick={() => window.location.reload()}>{el}</button>
               )}
             />
           </div>
@@ -100,7 +98,7 @@ export class TopErrorBoundary extends React.Component<
                     }
                   }}
                 >
-                  {el as React.ReactElement}
+                  {el}
                 </button>
               )}
             />
@@ -125,9 +123,7 @@ export class TopErrorBoundary extends React.Component<
               <Trans
                 i18nKey="errorSplash.openIssueMessage"
                 button={(el) => (
-                  <button onClick={() => this.createGithubIssue()}>
-                    {el as React.ReactElement}
-                  </button>
+                  <button onClick={() => this.createGithubIssue()}>{el}</button>
                 )}
               />
             </div>

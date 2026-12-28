@@ -1,42 +1,47 @@
-import type { RoughCanvas } from "roughjs/bin/canvas";
-import type { Drawable } from "roughjs/bin/core";
+import type { EditorInterface } from "@excalidraw/common";
 import type {
   ExcalidrawElement,
-  ExcalidrawTextElement,
-  NonDeletedElementsMap,
   NonDeletedExcalidrawElement,
   NonDeletedSceneElementsMap,
-} from "../element/types";
+} from "@excalidraw/element/types";
+
+import type { RenderEnvironment } from "@excalidraw/element/renderEnvironment";
+
+import type {
+  SVGPathString,
+  ElementShape,
+  ElementShapes,
+} from "@excalidraw/element/types";
+
+import type {
+  RenderableElementsMap,
+  StaticCanvasRenderConfig,
+} from "@excalidraw/element/types";
+
+import type { RoughCanvas } from "@excalidraw/sloppy";
+
+import type { Renderer } from "./Renderer";
+
 import type {
   AppClassProperties,
   AppState,
   EmbedsValidationStatus,
-  ElementsPendingErasure,
   InteractiveCanvasAppState,
   StaticCanvasAppState,
   SocketId,
-  UserIdleState,
-  Device,
 } from "../types";
-import type { MakeBrand } from "../utility-types";
 
-export type RenderableElementsMap = NonDeletedElementsMap &
-  MakeBrand<"RenderableElementsMap">;
+export type { RenderableElementsMap, StaticCanvasRenderConfig };
 
-export type StaticCanvasRenderConfig = {
-  canvasBackgroundColor: AppState["viewBackgroundColor"];
-  // extra options passed to the renderer
-  // ---------------------------------------------------------------------------
-  imageCache: AppClassProperties["imageCache"];
-  renderGrid: boolean;
-  /** when exporting the behavior is slightly different (e.g. we can't use
-   CSS filters), and we disable render optimizations for best output */
-  isExporting: boolean;
-  embedsValidationStatus: EmbedsValidationStatus;
-  elementsPendingErasure: ElementsPendingErasure;
-};
+export type { SVGPathString, ElementShape, ElementShapes };
 
 export type SVGRenderConfig = {
+  /**
+   * Host environment used for the text measurements this render needs (the
+   * SVG itself is built through `exportToSvg`'s owner document). Defaults to
+   * the browser's.
+   */
+  renderEnvironment?: RenderEnvironment;
   offsetX: number;
   offsetY: number;
   isExporting: boolean;
@@ -45,29 +50,35 @@ export type SVGRenderConfig = {
   frameRendering: AppState["frameRendering"];
   canvasBackgroundColor: AppState["viewBackgroundColor"];
   embedsValidationStatus: EmbedsValidationStatus;
+  /**
+   * whether to attempt to reuse images as much as possible through symbols
+   * (reduces SVG size, but may be incompoatible with some SVG renderers)
+   *
+   * @default true
+   */
+  reuseImages: boolean;
+  theme: AppState["theme"];
 };
 
 export type InteractiveCanvasRenderConfig = {
   // collab-related state
   // ---------------------------------------------------------------------------
+  // (remote cursors are read from `app.remoteCursors` on every frame)
   remoteSelectedElementIds: Map<ExcalidrawElement["id"], SocketId[]>;
-  remotePointerViewportCoords: Map<SocketId, { x: number; y: number }>;
-  remotePointerUserStates: Map<SocketId, UserIdleState>;
-  remotePointerUsernames: Map<SocketId, string>;
-  remotePointerButton: Map<SocketId, string | undefined>;
   selectionColor: string;
+  lastViewportPosition: { x: number; y: number };
   // extra options passed to the renderer
   // ---------------------------------------------------------------------------
   renderScrollbars?: boolean;
 };
 
 export type RenderInteractiveSceneCallback = {
-  atLeastOneVisibleElement: boolean;
-  elementsMap: RenderableElementsMap;
   scrollBars?: ScrollBars;
 };
 
 export type StaticSceneRenderConfig = {
+  /** Editor only: adjust visibility for the current animation frame. */
+  renderer?: Renderer;
   canvas: HTMLCanvasElement;
   rc: RoughCanvas;
   elementsMap: RenderableElementsMap;
@@ -78,7 +89,16 @@ export type StaticSceneRenderConfig = {
   renderConfig: StaticCanvasRenderConfig;
 };
 
+export type InteractiveSceneRenderAnimationState = {
+  bindingHighlight: { runtime: number } | undefined;
+  /** a remote cursor is still moving */
+  remoteCursors?: true;
+  /** A collaborator's transforms are still animating. */
+  remoteTransforms?: true;
+};
+
 export type InteractiveSceneRenderConfig = {
+  app: AppClassProperties;
   canvas: HTMLCanvasElement | null;
   elementsMap: RenderableElementsMap;
   visibleElements: readonly NonDeletedExcalidrawElement[];
@@ -87,18 +107,27 @@ export type InteractiveSceneRenderConfig = {
   scale: number;
   appState: InteractiveCanvasAppState;
   renderConfig: InteractiveCanvasRenderConfig;
-  device: Device;
+  editorInterface: EditorInterface;
   callback: (data: RenderInteractiveSceneCallback) => void;
+  animationState?: InteractiveSceneRenderAnimationState;
+  deltaTime: number;
+};
+
+export type NewElementSceneRenderConfig = {
+  canvas: HTMLCanvasElement | null;
+  rc: RoughCanvas;
+  newElement: NonDeletedExcalidrawElement | null;
+  elementsMap: RenderableElementsMap;
+  allElementsMap: NonDeletedSceneElementsMap;
+  scale: number;
+  appState: AppState;
+  renderConfig: StaticCanvasRenderConfig;
 };
 
 export type SceneScroll = {
   scrollX: number;
   scrollY: number;
 };
-
-export interface Scene {
-  elements: ExcalidrawTextElement[];
-}
 
 export type ExportType =
   | "png"
@@ -113,28 +142,13 @@ export type ScrollBars = {
     y: number;
     width: number;
     height: number;
+    deltaMultiplier: number;
   } | null;
   vertical: {
     x: number;
     y: number;
     width: number;
     height: number;
+    deltaMultiplier: number;
   } | null;
-};
-
-export type ElementShape = Drawable | Drawable[] | null;
-
-export type ElementShapes = {
-  rectangle: Drawable;
-  ellipse: Drawable;
-  diamond: Drawable;
-  iframe: Drawable;
-  embeddable: Drawable;
-  freedraw: Drawable | null;
-  arrow: Drawable[];
-  line: Drawable[];
-  text: null;
-  image: null;
-  frame: null;
-  magicframe: null;
 };

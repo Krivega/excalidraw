@@ -1,24 +1,41 @@
-import { defaultLang } from "../../packages/excalidraw/i18n";
-import { UI } from "../../packages/excalidraw/tests/helpers/ui";
+import { Excalidraw, MainMenu } from "@excalidraw/excalidraw";
+import { defaultLang, languages } from "@excalidraw/excalidraw/i18n";
+import { UI } from "@excalidraw/excalidraw/tests/helpers/ui";
 import {
-  fireEvent,
-  render,
   screen,
+  fireEvent,
   waitFor,
-} from "../../packages/excalidraw/tests/test-utils";
+  render,
+} from "@excalidraw/excalidraw/tests/test-utils";
 
-import ExcalidrawApp from "../App";
+import { LanguageList } from "../app-language/LanguageList";
+import { useAppLangCode } from "../app-language/language-state";
+import { Provider } from "../app-jotai";
+
+const TEST_LANG_CODE = "fr-FR";
+
+const TestApp = () => {
+  const [langCode] = useAppLangCode();
+
+  return (
+    <Excalidraw langCode={langCode}>
+      <MainMenu>
+        <MainMenu.ItemCustom>
+          <LanguageList />
+        </MainMenu.ItemCustom>
+      </MainMenu>
+    </Excalidraw>
+  );
+};
 
 describe("Test LanguageList", () => {
   it("rerenders UI on language change", async () => {
+    expect(languages.some((lang) => lang.code === TEST_LANG_CODE)).toBe(true);
+
     await render(
-      <ExcalidrawApp
-        username="test"
-        BACKEND_V2_POST="https://json.excalidraw.com/api/v2/post/"
-        BACKEND_V2_GET="https://json.excalidraw.com/api/v2/"
-        HTTP_STORAGE_BACKEND_URL="https://json.excalidraw.com/api/storage/v2/"
-        onError={console.error}
-      />,
+      <Provider>
+        <TestApp />
+      </Provider>,
     );
 
     // select rectangle tool to show properties menu
@@ -28,9 +45,9 @@ describe("Test LanguageList", () => {
     fireEvent.click(document.querySelector(".dropdown-menu-button")!);
 
     fireEvent.change(document.querySelector(".dropdown-select__language")!, {
-      target: { value: "de-DE" },
+      target: { value: TEST_LANG_CODE },
     });
-    // switching to german, `thin` label should no longer exist
+    // switching to French, `thin` label should no longer exist
     await waitFor(() => expect(screen.queryByTitle(/thin/i)).toBeNull());
     // reset language
     fireEvent.change(document.querySelector(".dropdown-select__language")!, {

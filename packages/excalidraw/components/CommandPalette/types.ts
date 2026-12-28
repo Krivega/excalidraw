@@ -1,8 +1,12 @@
 import type { ActionManager } from "../../actions/manager";
 import type { Action } from "../../actions/types";
-import type { UIAppState } from "../../types";
 
 export type CommandPaletteItem = {
+  /**
+   * stable identity of the command (e.g. for "last used"). Set it when the
+   * label changes with state (e.g. "Mute" ↔ "Unmute"). Defaults to `label`.
+   */
+  id?: string;
   label: string;
   /** additional keywords to match against
    * (appended to haystack, not displayed) */
@@ -12,11 +16,11 @@ export type CommandPaletteItem = {
    * (deburred name + keywords)
    */
   haystack?: string;
-  icon?: React.ReactNode | ((appState: UIAppState) => React.ReactNode);
+  icon?: Action["icon"];
   category: string;
   order?: number;
   predicate?: boolean | Action["predicate"];
-  shortcut?: string;
+  shortcut?: string | null;
   /** if false, command will not show while in view mode */
   viewMode?: boolean;
   perform: (data: {

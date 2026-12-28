@@ -1,64 +1,43 @@
 import {
   compressData,
   decompressData,
-} from "../../packages/excalidraw/data/encode";
+} from "@excalidraw/excalidraw/data/encode";
 import {
-  IV_LENGTH_BYTES,
   decryptData,
   generateEncryptionKey,
-} from "../../packages/excalidraw/data/encryption";
-import { serializeAsJSON } from "../../packages/excalidraw/data/json";
-import { restore } from "../../packages/excalidraw/data/restore";
-import type { ImportedDataState } from "../../packages/excalidraw/data/types";
-import type { SceneBounds } from "../../packages/excalidraw/element/bounds";
-import { isInvisiblySmallElement } from "../../packages/excalidraw/element/sizeHelpers";
-import { isInitializedImageElement } from "../../packages/excalidraw/element/typeChecks";
+  IV_LENGTH_BYTES,
+} from "@excalidraw/excalidraw/data/encryption";
+import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
+import { isInitializedImageElement } from "@excalidraw/element";
+import { t } from "@excalidraw/excalidraw/i18n";
+import { bytesToHexString } from "@excalidraw/common";
+
+import type { UserIdleState } from "@excalidraw/common";
+import type { ElementPatch } from "@excalidraw/excalidraw";
+import type { ImportedDataState } from "@excalidraw/excalidraw/data/types";
+import type { SceneBounds } from "@excalidraw/element";
 import type {
   ExcalidrawElement,
   FileId,
   OrderedExcalidrawElement,
-} from "../../packages/excalidraw/element/types";
-import { t } from "../../packages/excalidraw/i18n";
+} from "@excalidraw/element/types";
 import type {
   AppState,
   BinaryFileData,
   BinaryFiles,
   SocketId,
-  UserIdleState,
-} from "../../packages/excalidraw/types";
-import type { MakeBrand } from "../../packages/excalidraw/utility-types";
-import { bytesToHexString } from "../../packages/excalidraw/utils";
-import type { WS_SUBTYPES } from "../app_constants";
-import {
-  DELETED_ELEMENT_TIMEOUT,
-  FILE_UPLOAD_MAX_BYTES,
-  ROOM_ID_BYTES,
-} from "../app_constants";
+} from "@excalidraw/excalidraw/types";
+
+import { FILE_UPLOAD_MAX_BYTES, ROOM_ID_BYTES } from "../app_constants";
+
 import { encodeFilesForUpload } from "./FileManager";
 import { getStorageBackend } from "./config";
 import getHeaders from "./getHeaders";
 
-export type SyncableExcalidrawElement = OrderedExcalidrawElement &
-  MakeBrand<"SyncableExcalidrawElement">;
+import type { WS_SUBTYPES } from "../app_constants";
 
-export const isSyncableElement = (
-  element: OrderedExcalidrawElement,
-): element is SyncableExcalidrawElement => {
-  if (element.isDeleted) {
-    if (element.updated > Date.now() - DELETED_ELEMENT_TIMEOUT) {
-      return true;
-    }
-    return false;
-  }
-  return !isInvisiblySmallElement(element);
-};
-
-export const getSyncableElements = (
-  elements: readonly OrderedExcalidrawElement[],
-) =>
-  elements.filter((element) =>
-    isSyncableElement(element),
-  ) as SyncableExcalidrawElement[];
+const BACKEND_V2_GET = import.meta.env.VITE_APP_BACKEND_V2_GET_URL;
+const BACKEND_V2_POST = import.meta.env.VITE_APP_BACKEND_V2_POST_URL;
 
 const generateRoomId = async () => {
   const buffer = new Uint8Array(ROOM_ID_BYTES);
@@ -78,23 +57,43 @@ export type SocketUpdateDataSource = {
   SCENE_INIT: {
     type: WS_SUBTYPES.INIT;
     payload: {
-      elements: readonly ExcalidrawElement[];
+      elements: readonly OrderedExcalidrawElement[];
     };
   };
   SCENE_UPDATE: {
     type: WS_SUBTYPES.UPDATE;
     payload: {
-      elements: readonly ExcalidrawElement[];
+      elements: readonly OrderedExcalidrawElement[];
+      /** Second message format only. */
+      patches?: readonly ElementPatch[];
+      /** Sender of the transform and the peer to ask for missing patch bases. */
+      socketId?: SocketId;
     };
   };
   MOUSE_LOCATION: {
     type: WS_SUBTYPES.MOUSE_LOCATION;
     payload: {
       socketId: SocketId;
-      pointer: { x: number; y: number; tool: "pointer" | "laser" };
+      pointer: {
+        x: number;
+        y: number;
+        tool: "pointer" | "laser";
+        /** see `CollaboratorPointer["selectionBoxOrigin"]` */
+        selectionBoxOrigin?: { x: number; y: number };
+        /** see `CollaboratorPointer["lassoOrigin"]` */
+        lassoOrigin?: { x: number; y: number };
+      };
       button: "down" | "up";
-      selectedElementIds: AppState["selectedElementIds"];
+      /** Missing in the second message format while it stays the same. */
+      selectedElementIds?: AppState["selectedElementIds"];
       username: string;
+      /**
+       * The path since the previous update as `[t, x, y]`, `t` being the
+       * sender's clock in ms. Ends at `pointer`. Missing from older clients.
+       */
+      samples?: [t: number, x: number, y: number][];
+      /** sent along with a scene update the pointer made */
+      withScene?: boolean;
     };
   };
   USER_VISIBLE_SCENE_BOUNDS: {
@@ -113,6 +112,27 @@ export type SocketUpdateDataSource = {
       username: string;
     };
   };
+  /**
+   * Second message format: asks the sender of patches for the elements they
+   * couldn't be applied to. It sends them to the room, whole.
+   */
+  ELEMENTS_REQUEST: {
+    type: WS_SUBTYPES.ELEMENTS_REQUEST;
+    payload: {
+      ids: readonly ExcalidrawElement["id"][];
+    };
+  };
+  /**
+   * The user with `socketId` joined and is sent the scene by the sender, or
+   * is the sender and has the scene already: nobody else sends it. Older
+   * clients don't send it, and ignore it.
+   */
+  JOIN_ANSWERED: {
+    type: WS_SUBTYPES.JOIN_ANSWERED;
+    payload: {
+      socketId: SocketId;
+    };
+  };
 };
 
 export type SocketUpdateDataIncoming =
@@ -122,6 +142,23 @@ export type SocketUpdateData =
   SocketUpdateDataSource[keyof SocketUpdateDataSource] & {
     _brand: "socketUpdateData";
   };
+
+const RE_COLLAB_LINK = /^#room=([a-zA-Z0-9_-]+),([a-zA-Z0-9_-]+)$/;
+
+export const isCollaborationLink = (link: string) => {
+  const hash = new URL(link).hash;
+  return RE_COLLAB_LINK.test(hash);
+};
+
+export const getCollaborationLinkData = (link: string) => {
+  const hash = new URL(link).hash;
+  const match = hash.match(RE_COLLAB_LINK);
+  if (match && match[2].length !== 22) {
+    window.alert(t("alerts.invalidEncryptionKey"));
+    return null;
+  }
+  return match ? { roomId: match[1], roomKey: match[2] } : null;
+};
 
 export const generateCollaborationLinkData = async () => {
   const roomId = await generateRoomId();
@@ -177,25 +214,35 @@ const legacy_decodeFromBackend = async ({
   };
 };
 
-const importFromBackend = async ({
-  id,
-  decryptionKey,
-  BACKEND_V2_GET,
-  onError,
-  token,
-}: {
-  id: string;
-  decryptionKey: string;
-  BACKEND_V2_GET: string;
-  onError: (error: Error) => void;
-  token?: string;
-}): Promise<ImportedDataState> => {
+export const importFromBackend = async (
+  id: string,
+  decryptionKey: string,
+  {
+    BACKEND_V2_GET: backend,
+    token,
+    onError,
+  }: {
+    BACKEND_V2_GET?: string;
+    token?: string;
+    onError?: (error: Error) => void;
+  } = {},
+): Promise<ImportedDataState> => {
+  const reportFailure = () => {
+    const message = t("alerts.importBackendFailed");
+    if (onError) {
+      onError(new Error(message));
+    } else {
+      window.alert(message);
+    }
+  };
+
   try {
-    const headers = getHeaders({ token });
-    const response = await fetch(`${BACKEND_V2_GET}${id}`, { headers });
+    const response = await fetch(`${backend ?? BACKEND_V2_GET}${id}`, {
+      headers: backend ? getHeaders({ token }) : undefined,
+    });
 
     if (!response.ok) {
-      onError(new Error(t("alerts.importBackendFailed")));
+      reportFailure();
       return {};
     }
     const buffer = await response.arrayBuffer();
@@ -220,84 +267,33 @@ const importFromBackend = async ({
         "error when decoding shareLink data using the new format:",
         error,
       );
-      return legacy_decodeFromBackend({ buffer, decryptionKey });
+      return await legacy_decodeFromBackend({ buffer, decryptionKey });
     }
   } catch (error: any) {
-    onError(new Error(t("alerts.importBackendFailed")));
+    reportFailure();
     console.error(error);
     return {};
   }
-};
-
-export const loadScene = async ({
-  id,
-  privateKey,
-  localDataState,
-  BACKEND_V2_GET,
-  onError,
-  token,
-}: {
-  id?: string | null;
-  privateKey?: string | null;
-  // Supply local state even if importing from backend to ensure we restore
-  // localStorage user settings which we do not persist on server.
-  // Non-optional so we don't forget to pass it even if `undefined`.
-  localDataState: ImportedDataState | undefined | null;
-  BACKEND_V2_GET?: string;
-  onError: (error: Error) => void;
-  token?: string;
-}) => {
-  let data;
-  if (id != null && privateKey != null && BACKEND_V2_GET) {
-    // the private key is used to decrypt the content from the server, take
-    // extra care not to leak it
-    data = restore(
-      await importFromBackend({
-        id,
-        decryptionKey: privateKey,
-        BACKEND_V2_GET,
-        onError,
-        token,
-      }),
-      localDataState?.appState,
-      localDataState?.elements,
-      { repairBindings: true, refreshDimensions: false },
-    );
-  } else {
-    data = restore(localDataState || null, null, null, {
-      repairBindings: true,
-    });
-  }
-
-  return {
-    elements: data.elements,
-    appState: data.appState,
-    // note: this will always be empty because we're not storing files
-    // in the scene database/localStorage, and instead fetch them async
-    // from a different database
-    files: data.files,
-  };
 };
 
 type ExportToBackendResult =
   | { url: null; errorMessage: string }
   | { url: string; errorMessage: null };
 
-export const exportToBackend = async ({
-  elements,
-  appState,
-  files,
-  BACKEND_V2_POST,
-  HTTP_STORAGE_BACKEND_URL,
-  token,
-}: {
-  elements: readonly ExcalidrawElement[];
-  appState: Partial<AppState>;
-  files: BinaryFiles;
-  BACKEND_V2_POST: string;
-  HTTP_STORAGE_BACKEND_URL: string;
-  token?: string;
-}): Promise<ExportToBackendResult> => {
+export const exportToBackend = async (
+  elements: readonly ExcalidrawElement[],
+  appState: Partial<AppState>,
+  files: BinaryFiles,
+  {
+    BACKEND_V2_POST: backend,
+    HTTP_STORAGE_BACKEND_URL,
+    token,
+  }: {
+    BACKEND_V2_POST?: string;
+    HTTP_STORAGE_BACKEND_URL?: string;
+    token?: string;
+  } = {},
+): Promise<ExportToBackendResult> => {
   const encryptionKey = await generateEncryptionKey("string");
 
   const payload = await compressData(
@@ -321,11 +317,10 @@ export const exportToBackend = async ({
       maxBytes: FILE_UPLOAD_MAX_BYTES,
     });
 
-    const headers = getHeaders({ token });
-    const response = await fetch(BACKEND_V2_POST, {
+    const response = await fetch(backend ?? BACKEND_V2_POST, {
+      headers: backend ? getHeaders({ token }) : undefined,
       method: "POST",
-      body: payload.buffer as ArrayBuffer,
-      headers,
+      body: payload.buffer,
     });
     const json = await response.json();
     if (json.id) {
@@ -335,13 +330,22 @@ export const exportToBackend = async ({
       url.hash = `json=${json.id},${encryptionKey}`;
       const urlString = url.toString();
 
-      const storageBackend = await getStorageBackend();
-      await storageBackend.saveFilesToStorageBackend({
+      const storage = getStorageBackend(
+        HTTP_STORAGE_BACKEND_URL ? "http" : "firebase",
+      );
+      const { erroredFiles } = await storage.saveFilesToStorageBackend({
+        HTTP_STORAGE_BACKEND_URL: HTTP_STORAGE_BACKEND_URL ?? "",
+        token,
         prefix: `/files/shareLinks/${json.id}`,
         files: filesToUpload,
-        HTTP_STORAGE_BACKEND_URL,
       });
 
+      if (erroredFiles.length) {
+        return {
+          url: null,
+          errorMessage: t("alerts.couldNotCreateShareableLink"),
+        };
+      }
       return { url: urlString, errorMessage: null };
     } else if (json.error_class === "RequestTooLargeError") {
       return {

@@ -1,8 +1,10 @@
-import { Excalidraw } from "../index";
 import { queryByTestId, fireEvent } from "@testing-library/react";
-import { render } from "../tests/test-utils";
-import { Pointer, UI } from "../tests/helpers/ui";
+import React from "react";
+
+import { Excalidraw } from "../index";
 import { API } from "../tests/helpers/api";
+import { Pointer, UI } from "../tests/helpers/ui";
+import { render } from "../tests/test-utils";
 
 const { h } = window;
 const mouse = new Pointer("mouse");
@@ -56,7 +58,7 @@ describe("element locking", () => {
     const item = queryByTestId(UI.queryContextMenu()!, "unlockAllElements");
     expect(item).not.toBe(null);
 
-    fireEvent.click(item!.querySelector("button")!);
+    fireEvent.click(item!);
 
     expect(h.elements.map((el) => el.locked)).toEqual([false, false, false]);
     // should select the unlocked elements

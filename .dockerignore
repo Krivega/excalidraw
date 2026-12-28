@@ -6,14 +6,12 @@
 !.prettierrc
 !excalidraw-app/
 !package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
 !public/
 !packages/
+!scripts/
 !tsconfig.json
-!yarn.lock
-!index.html
-!index.tsx
-!vite.config.ts
-!vitest.config.ts
 !launcher.py
 
 # keep (sub)sub directories at the end to exclude from explicit included

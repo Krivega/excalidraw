@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+
 import {
   getValidatedExternalSceneUrl,
   getValidatedLink,
@@ -67,7 +68,7 @@ describe("external URL validation", () => {
       expect(getValidatedLink(url)).toBeNull();
       expect(getValidatedExternalSceneUrl(url)).toBeNull();
       expect(preventInvalidLinkOpen(url, { preventDefault })).toBe(true);
-      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(preventDefault).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -109,7 +110,7 @@ describe("external URL validation", () => {
     expect(preventInvalidLinkOpen("about:blank", { preventDefault })).toBe(
       true,
     );
-    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(preventDefault).toHaveBeenCalledTimes(1);
   });
 
   it("keeps navigation enabled for an HTTPS canvas link", () => {

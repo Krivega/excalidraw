@@ -1,41 +1,41 @@
-import { nanoid } from "nanoid";
 import React from "react";
-import { trackEvent } from "../../packages/excalidraw/analytics";
-import { Card } from "../../packages/excalidraw/components/Card";
-import { ExcalidrawLogo } from "../../packages/excalidraw/components/ExcalidrawLogo";
-import { ToolButton } from "../../packages/excalidraw/components/ToolButton";
-import { MIME_TYPES } from "../../packages/excalidraw/constants";
+import { nanoid } from "nanoid";
+
+import { trackEvent } from "@excalidraw/excalidraw/analytics";
+import { Card } from "@excalidraw/excalidraw/components/Card";
+import { ExcalidrawLogo } from "@excalidraw/excalidraw/components/ExcalidrawLogo";
+import { IconButton } from "@excalidraw/excalidraw/components/IconButton";
+import { MIME_TYPES, getFrame } from "@excalidraw/common";
 import {
   encryptData,
   generateEncryptionKey,
-} from "../../packages/excalidraw/data/encryption";
-import { serializeAsJSON } from "../../packages/excalidraw/data/json";
-import { isInitializedImageElement } from "../../packages/excalidraw/element/typeChecks";
+} from "@excalidraw/excalidraw/data/encryption";
+import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
+import { isInitializedImageElement } from "@excalidraw/element";
+import { useI18n } from "@excalidraw/excalidraw/i18n";
+
 import type {
   FileId,
   NonDeletedExcalidrawElement,
-} from "../../packages/excalidraw/element/types";
-import { useI18n } from "../../packages/excalidraw/i18n";
+} from "@excalidraw/element/types";
 import type {
   AppState,
   BinaryFileData,
   BinaryFiles,
-} from "../../packages/excalidraw/types";
-import { getFrame } from "../../packages/excalidraw/utils";
+} from "@excalidraw/excalidraw/types";
+
 import { FILE_UPLOAD_MAX_BYTES } from "../app_constants";
 import { encodeFilesForUpload } from "../data/FileManager";
 import { getStorageBackend } from "../data/config";
-import { loadFirebaseStorage } from "../data/firebase";
+import { uploadBytesToFirebase } from "../data/firebase";
 
 export const exportToExcalidrawPlus = async (
   elements: readonly NonDeletedExcalidrawElement[],
   appState: Partial<AppState>,
   files: BinaryFiles,
   name: string,
-  HTTP_STORAGE_BACKEND_URL: string,
+  HTTP_STORAGE_BACKEND_URL?: string,
 ) => {
-  const firebase = await loadFirebaseStorage();
-
   const id = `${nanoid(12)}`;
 
   const encryptionKey = (await generateEncryptionKey())!;
@@ -51,16 +51,12 @@ export const exportToExcalidrawPlus = async (
     },
   );
 
-  // FIXME StorageBackend not covered this case, we should remove the use-case in the web page
-  await firebase
-    .storage()
-    .ref(`/migrations/scenes/${id}`)
-    .put(blob, {
-      customMetadata: {
-        data: JSON.stringify({ version: 2, name }),
-        created: Date.now().toString(),
-      },
-    });
+  await uploadBytesToFirebase(`/migrations/scenes/${id}`, blob, {
+    customMetadata: {
+      data: JSON.stringify({ version: 2, name }),
+      created: Date.now().toString(),
+    },
+  });
 
   const filesMap = new Map<FileId, BinaryFileData>();
   for (const element of elements) {
@@ -76,11 +72,12 @@ export const exportToExcalidrawPlus = async (
       maxBytes: FILE_UPLOAD_MAX_BYTES,
     });
 
-    const storageBackend = await getStorageBackend();
-    await storageBackend.saveFilesToStorageBackend({
+    await getStorageBackend(
+      HTTP_STORAGE_BACKEND_URL ? "http" : "firebase",
+    ).saveFilesToStorageBackend({
+      HTTP_STORAGE_BACKEND_URL: HTTP_STORAGE_BACKEND_URL ?? "",
       prefix: `/migrations/files/scenes/${id}`,
       files: filesToUpload,
-      HTTP_STORAGE_BACKEND_URL,
     });
   }
 
@@ -96,7 +93,7 @@ export const ExportToExcalidrawPlus: React.FC<{
   appState: Partial<AppState>;
   files: BinaryFiles;
   name: string;
-  HTTP_STORAGE_BACKEND_URL: string;
+  HTTP_STORAGE_BACKEND_URL?: string;
   onError: (error: Error) => void;
   onSuccess: () => void;
 }> = ({
@@ -124,7 +121,7 @@ export const ExportToExcalidrawPlus: React.FC<{
       <div className="Card-details">
         {t("exportDialog.excalidrawplus_description")}
       </div>
-      <ToolButton
+      <IconButton
         className="Card-button"
         type="button"
         title={t("exportDialog.excalidrawplus_button")}

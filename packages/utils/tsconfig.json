@@ -1,16 +1,9 @@
 {
+  "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "target": "ESNext",
-    "strict": true,
-    "outDir": "dist",
-    "skipLibCheck": true,
-    "declaration": true,
-    "emitDeclarationOnly": true,
-    "allowSyntheticDefaultImports": true,
-    "module": "ESNext",
-    "moduleResolution": "Node",
-    "resolveJsonModule": true,
-    "jsx": "react-jsx"
+    "rootDir": "../",
+    "outDir": "./dist/types"
   },
-  "exclude": ["**/*.test.*", "**/tests/*", "types", "dist"]
+  "include": ["src/**/*", "global.d.ts", "../excalidraw/scene/export.ts", "../excalidraw/fonts/resolvers.ts", "../common/src", "../element/src", "../history/src", "../laser-pointer/src", "../math/src", "../sloppy/src"],
+  "exclude": ["**/*.test.*", "../*/src/**/*.test.*", "tests", "types", "examples", "dist"]
 }

@@ -1,7 +1,7 @@
-import "./Stack.scss";
-
-import clsx from "clsx";
 import React, { forwardRef } from "react";
+import clsx from "clsx";
+
+import "./Stack.scss";
 
 type StackProps = {
   children: React.ReactNode;
@@ -12,8 +12,11 @@ type StackProps = {
   style?: React.CSSProperties;
 };
 
-const RowStack = forwardRef<HTMLDivElement, StackProps>(
-  ({ children, gap, align, justifyContent, className, style }, ref) => {
+const RowStack = forwardRef(
+  (
+    { children, gap, align, justifyContent, className, style }: StackProps,
+    ref: React.ForwardedRef<HTMLDivElement>,
+  ) => {
     return (
       <div
         className={clsx("Stack Stack_horizontal", className)}
@@ -31,8 +34,11 @@ const RowStack = forwardRef<HTMLDivElement, StackProps>(
   },
 );
 
-const ColStack = forwardRef<HTMLDivElement, StackProps>(
-  ({ children, gap, align, justifyContent, className, style }, ref) => {
+const ColStack = forwardRef(
+  (
+    { children, gap, align, justifyContent, className, style }: StackProps,
+    ref: React.ForwardedRef<HTMLDivElement>,
+  ) => {
     return (
       <div
         className={clsx("Stack Stack_vertical", className)}

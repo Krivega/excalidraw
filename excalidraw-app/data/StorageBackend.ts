@@ -1,10 +1,9 @@
+import type { ExcalidrawElement, FileId } from "@excalidraw/element/types";
+import type { AppState, BinaryFileData } from "@excalidraw/excalidraw/types";
+import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
+
+import type { SyncableExcalidrawElement } from "./syncable";
 import type { Socket as ISocketIO } from "socket.io-client";
-import type { SyncableExcalidrawElement } from ".";
-import type {
-  ExcalidrawElement,
-  FileId,
-} from "../../packages/excalidraw/element/types";
-import type { AppState, BinaryFileData } from "../../packages/excalidraw/types";
 import type Portal from "../collab/Portal";
 
 export interface StorageBackend {
@@ -12,17 +11,18 @@ export interface StorageBackend {
   saveToStorageBackend: (parameters: {
     portal: Portal;
     elements: readonly SyncableExcalidrawElement[];
+    pendingUploads?: Promise<FileId[]>[];
     appState: AppState;
     HTTP_STORAGE_BACKEND_URL: string;
     token?: string;
-  }) => Promise<SyncableExcalidrawElement[] | null>;
+  }) => Promise<RemoteExcalidrawElement[] | null>;
   loadFromStorageBackend: (parameters: {
     roomId: string;
     roomKey: string;
     socket: ISocketIO | null;
     HTTP_STORAGE_BACKEND_URL: string;
     token?: string;
-  }) => Promise<readonly ExcalidrawElement[] | null>;
+  }) => Promise<readonly SyncableExcalidrawElement[] | null>;
   saveFilesToStorageBackend: (parameters: {
     prefix: string;
     files: {
@@ -32,8 +32,8 @@ export interface StorageBackend {
     HTTP_STORAGE_BACKEND_URL: string;
     token?: string;
   }) => Promise<{
-    savedFiles: Map<FileId, true>;
-    erroredFiles: Map<FileId, true>;
+    savedFiles: FileId[];
+    erroredFiles: FileId[];
   }>;
   loadFilesFromStorageBackend: (parameters: {
     prefix: string;
@@ -49,6 +49,6 @@ export interface StorageBackend {
 
 export interface StoredScene {
   sceneVersion: number;
-  iv: Uint8Array;
+  iv: Uint8Array<ArrayBuffer>;
   ciphertext: ArrayBuffer;
 }

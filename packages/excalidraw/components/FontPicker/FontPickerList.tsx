@@ -520,8 +520,8 @@ export const FontPickerList = React.memo(
         container={container}
         style={{ width: "15rem" }}
         onClose={() => {
-          onClose();
-
+          // Unmount already reset the preview. Radix restores focus on a
+          // timer, so resetting again here can overwrite a pending reopen.
           // Refocus text editor when font picker closes if we were editing text
           if (app.state.editingTextElement) {
             setTimeout(() => {

@@ -150,6 +150,7 @@ import DebugCanvas, {
   isVisualDebuggerEnabled,
   loadSavedDebugState,
 } from "./components/DebugCanvas";
+import { hasHiddenImage } from "./collab/roomImport";
 import { useSimulatedCollaborators } from "./debugCollaborators";
 import { AIComponents } from "./components/AI";
 import { ExcalidrawPlusIframeExport } from "./ExcalidrawPlusIframeExport";
@@ -241,6 +242,8 @@ type TProps = {
   langCode?: string;
   isCollaborating?: boolean;
   isLaserPointerButton?: boolean;
+  unsafeImageImportMessage?: string;
+  stickyNoteWarning?: string;
   onRoomImport?: (room: RoomImportAPI) => void;
   BACKEND_V2_POST: string;
   BACKEND_V2_GET: string;
@@ -890,6 +893,18 @@ const ExcalidrawWrapper = ({
     }
   };
 
+  const warnedAboutStickyNotes = useRef(false);
+  const getRoomImportError = useCallback<
+    NonNullable<ExcalidrawProps["getSceneImportError"]>
+  >(
+    (elements) =>
+      hasHiddenImage(elements)
+        ? embedded?.unsafeImageImportMessage?.trim() ||
+          "Cannot share cropped, framed or hidden images. Import a flattened copy instead."
+        : null,
+    [embedded?.unsafeImageImportMessage],
+  );
+
   const onChange = (
     elements: readonly OrderedExcalidrawElement[],
     appState: AppState,
@@ -899,6 +914,18 @@ const ExcalidrawWrapper = ({
 
     if (isCollaborating) {
       collabAPI?.syncElements(elements);
+      if (
+        embedded?.stickyNoteWarning &&
+        !warnedAboutStickyNotes.current &&
+        excalidrawAPI &&
+        elements.some((el) => !el.isDeleted && el.type === "stickynote")
+      ) {
+        warnedAboutStickyNotes.current = true;
+        excalidrawAPI.setToast({
+          message: embedded.stickyNoteWarning,
+          duration: 10000,
+        });
+      }
     }
 
     // this check is redundant, but since this is a hot path, it's best
@@ -1134,6 +1161,11 @@ const ExcalidrawWrapper = ({
         viewportStatusFrame={viewportStatusFrame}
         userToFollow={userToFollow}
         onChange={onChange}
+        getSceneImportError={
+          isCollaborating || embedded?.roomId || embedded?.isCollaborating
+            ? getRoomImportError
+            : undefined
+        }
         onUnload={embedded ? onUnload : undefined}
         onExport={onExport}
         initialData={initialStatePromiseRef.current.promise}

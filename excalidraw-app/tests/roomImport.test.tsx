@@ -1,8 +1,12 @@
 import { resolvablePromise } from "@excalidraw/common";
 import { syncInvalidIndices } from "@excalidraw/element";
+import { actionLoadScene } from "@excalidraw/excalidraw/actions/actionExport";
+import * as filesystem from "@excalidraw/excalidraw/data/filesystem";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { act, render, waitFor } from "@excalidraw/excalidraw/tests/test-utils";
 import { vi } from "vitest";
+
+import type { BinaryFileData } from "@excalidraw/excalidraw/types";
 
 import ExcalidrawApp from "../App";
 import { getSyncableElements } from "../data/syncable";
@@ -349,4 +353,137 @@ it("refuses a drawing that would be empty after restoring it", () => {
       files: {},
     }),
   ).toThrow("Empty");
+});
+
+describe("direct imports into a shared drawing", () => {
+  const confidential = () => {
+    const source = drawing();
+    const element = {
+      ...source.elements[0],
+      crop: {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 80,
+        naturalWidth: 80,
+        naturalHeight: 80,
+      },
+    };
+    return {
+      type: "excalidraw",
+      version: 2,
+      elements: [element],
+      files: {
+        source: {
+          ...source.files.source,
+          id: "source",
+          created: 1,
+        } as BinaryFileData,
+      },
+    };
+  };
+
+  it.each([false, true])(
+    "rejects cropped scene files before insertion (Shift: %s)",
+    async (shift) => {
+      await open();
+      const existing = API.createElement({
+        type: "rectangle",
+        id: "original-shape",
+      });
+      API.updateScene({ elements: syncInvalidIndices([existing]) });
+      const file = new File(
+        [JSON.stringify(confidential())],
+        "photo.excalidraw",
+        { type: "application/json" },
+      );
+      await act(async () => {
+        await window.h.app.loadFileToCanvas(
+          file,
+          null,
+          shift ? { clientX: 20, clientY: 20 } : undefined,
+        );
+      });
+      expect(window.h.state.errorMessage).toMatch(/cropped/i);
+      expect(window.h.elements).toEqual([existing]);
+      expect(window.h.app.files).toEqual({});
+      expect(upload).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the room unchanged when opening a cropped scene from the menu", async () => {
+    await open();
+    const file = new File(
+      [JSON.stringify(confidential())],
+      "photo.excalidraw",
+      { type: "application/json" },
+    );
+    const picker = vi.spyOn(filesystem, "fileOpen").mockResolvedValueOnce(file);
+    try {
+      act(() => API.executeAction(actionLoadScene));
+      await waitFor(() =>
+        expect(window.h.state.errorMessage).toMatch(/cropped/i),
+      );
+      expect(window.h.elements).toEqual([]);
+      expect(window.h.app.files).toEqual({});
+      expect(upload).not.toHaveBeenCalled();
+    } finally {
+      picker.mockRestore();
+    }
+  });
+
+  it("rejects an unprepared crop passed directly to the room API", () => {
+    expect(() => copyDrawing(confidential())).toThrow("flattened image");
+  });
+
+  it.each([
+    { isDeleted: true },
+    { scale: [0, 1] as [number, number] },
+    { strokeSharpness: "round" },
+    { frameId: "frame" },
+    { opacity: 0 },
+  ])("blocks a hidden clipboard attachment %o", async (overrides) => {
+    await open();
+    const { elements, files } = confidential();
+    const image = { ...elements[0], crop: null, ...overrides };
+    act(() =>
+      window.h.app.addElementsFromPasteOrLibrary({
+        elements: [image],
+        files,
+        position: "center",
+      }),
+    );
+    expect(window.h.state.errorMessage).toMatch(/cropped/i);
+    expect(window.h.app.files).toEqual({});
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("allows safe shapes from the clipboard", async () => {
+    await open();
+    act(() =>
+      window.h.app.addElementsFromPasteOrLibrary({
+        elements: [API.createElement({ type: "rectangle" })],
+        files: null,
+        position: "center",
+      }),
+    );
+    expect(window.h.elements).toMatchObject([{ type: "rectangle" }]);
+  });
+
+  it("rejects a cropped clipboard image before adding files or changing history", async () => {
+    await open();
+    const { elements, files } = confidential();
+    act(() =>
+      window.h.app.addElementsFromPasteOrLibrary({
+        elements,
+        files,
+        position: "center",
+      }),
+    );
+    expect(window.h.state.errorMessage).toMatch(/cropped/i);
+    expect(window.h.elements).toEqual([]);
+    expect(window.h.app.files).toEqual({});
+    expect(API.getUndoStack()).toHaveLength(0);
+    expect(upload).not.toHaveBeenCalled();
+  });
 });

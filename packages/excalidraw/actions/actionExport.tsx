@@ -466,6 +466,13 @@ export const actionLoadScene = register({
         appState: loadedAppState,
         files,
       } = await loadFromJSON(appState, elements);
+      const errorMessage = app.props.getSceneImportError?.(loadedElements);
+      if (errorMessage) {
+        return {
+          appState: { errorMessage },
+          captureUpdate: CaptureUpdateAction.NEVER,
+        };
+      }
       return {
         elements: loadedElements,
         appState: loadedAppState,

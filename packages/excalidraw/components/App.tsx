@@ -4784,6 +4784,15 @@ class App extends React.Component<AppProps, AppState> {
     }
   };
 
+  private rejectSceneImport(elements: readonly ExcalidrawElement[]) {
+    const errorMessage = this.props.getSceneImportError?.(elements);
+    if (!errorMessage) {
+      return false;
+    }
+    this.setState({ errorMessage });
+    return true;
+  }
+
   addElementsFromPasteOrLibrary = (opts: {
     elements: readonly ExcalidrawElement[];
     files: BinaryFiles | null;
@@ -4795,6 +4804,9 @@ class App extends React.Component<AppProps, AppState> {
     const elements = restoreElements(opts.elements, null, {
       deleteInvisibleElements: true,
     });
+    if (this.rejectSceneImport(elements)) {
+      return;
+    }
     const clientX =
       typeof opts.position === "object"
         ? opts.position.clientX
@@ -11090,6 +11102,9 @@ class App extends React.Component<AppProps, AppState> {
             });
             return;
           }
+          if (this.rejectSceneImport(scene.elements)) {
+            return;
+          }
           this.syncActionResult({
             ...scene,
             appState: {
@@ -11241,6 +11256,9 @@ class App extends React.Component<AppProps, AppState> {
             retainSeed: true,
             preserveFrameChildrenOrder: true,
           });
+          return;
+        }
+        if (this.rejectSceneImport(ret.data.elements)) {
           return;
         }
         // restore the fractional indices by mutating elements

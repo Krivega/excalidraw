@@ -36,6 +36,26 @@ import type { StorageBackend } from "../data/StorageBackend";
 
 const newFileId = customAlphabet("0123456789abcdef", 32);
 
+// Direct imports bypass the host's preparation of visible image pixels.
+// A frame may clip an image, so require a flattened copy for that case too.
+export const hasHiddenImage = (elements: readonly ExcalidrawElement[]) =>
+  elements.some(
+    (element) =>
+      isImageElement(element) &&
+      (element.isDeleted ||
+        element.crop != null ||
+        !Array.isArray(element.scale) ||
+        element.scale.length !== 2 ||
+        !element.scale.every((axis) => axis === 1 || axis === -1) ||
+        !Number.isFinite(element.angle) ||
+        !Number.isFinite(element.x + element.width) ||
+        !Number.isFinite(element.y + element.height) ||
+        element.frameId != null ||
+        element.roundness != null ||
+        !(element.opacity > 0 && element.opacity <= 100) ||
+        !(element.width > 0 && element.height > 0)),
+  );
+
 export const copyDrawing = (scene: BoardScene, css?: typeof CSS) => {
   const color = scene.appState?.viewBackgroundColor ?? "#ffffff";
   if (!isRoomColor(color, css)) {
@@ -70,6 +90,9 @@ export const copyDrawing = (scene: BoardScene, css?: typeof CSS) => {
       };
       if (!isImageElement(element)) {
         return { customData };
+      }
+      if (element.crop != null) {
+        throw new Error("Expected a flattened image");
       }
       const source = element.fileId;
       if (

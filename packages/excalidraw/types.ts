@@ -984,6 +984,10 @@ export interface ExcalidrawProps {
     button: "down" | "up";
     pointersMap: Gesture["pointers"];
   }) => void;
+  /** Return an explanation to cancel a scene import before it changes the document. */
+  getSceneImportError?: (
+    elements: readonly ExcalidrawElement[],
+  ) => string | null;
   onPaste?: (
     data: ClipboardData,
     event: ClipboardEvent | null,

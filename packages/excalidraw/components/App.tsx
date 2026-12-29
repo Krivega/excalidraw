@@ -5076,7 +5076,12 @@ class App extends React.Component<AppProps, AppState> {
     const nextFiles = replace ? {} : { ...this.files };
     const addedFiles: BinaryFiles = {};
 
-    const _files = Array.isArray(files) ? files : Object.values(files);
+    // Scene elements reference dictionary keys, even when a file has no id.
+    const _files = Array.isArray(files)
+      ? files
+      : Object.entries(files).map(([id, file]) =>
+          file.id === id ? file : { ...file, id: id as FileId },
+        );
 
     for (const fileData of _files) {
       if (nextFiles[fileData.id]) {

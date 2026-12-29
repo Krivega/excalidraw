@@ -1323,7 +1323,7 @@ const ExcalidrawWrapper = ({
         {excalidrawAPI && !isCollabDisabled && (
           <Collab
             onRoomImport={embedded?.onRoomImport}
-            roomCSS={containerRef.current?.ownerDocument.defaultView?.CSS}
+            roomDocument={containerRef.current?.ownerDocument}
             excalidrawAPI={excalidrawAPI}
             username={username}
             wsServerUrl={wsServerUrl}

@@ -66,7 +66,6 @@ import type { Mutable, ValueOf } from "@excalidraw/common/utility-types";
 
 import { appJotaiStore, atom } from "../app-jotai";
 import {
-  FILE_UPLOAD_MAX_BYTES,
   FIREBASE_STORAGE_PREFIXES,
   INITIAL_SCENE_UPDATE_TIMEOUT,
   LOAD_IMAGES_TIMEOUT,
@@ -75,11 +74,7 @@ import {
   WS_EVENTS,
 } from "../app_constants";
 import { generateCollaborationLinkData, getCollaborationLink } from "../data";
-import {
-  encodeFilesForUpload,
-  FileManager,
-  updateStaleImageStatuses,
-} from "../data/FileManager";
+import { FileManager, updateStaleImageStatuses } from "../data/FileManager";
 import { FileStatusStore } from "../data/fileStatusStore";
 import { LocalData } from "../data/LocalData";
 import { getStorageBackend } from "../data/config";
@@ -94,6 +89,7 @@ import { getSyncableElements } from "../data/syncable";
 
 import { collabErrorIndicatorAtom } from "./CollabError";
 import Portal from "./Portal";
+import { encodeRoomFiles } from "./roomFiles";
 import { createRoomImport } from "./roomImport";
 
 import type { RoomImportAPI } from "../boardTypes";
@@ -146,7 +142,7 @@ export interface CollabAPI {
 
 interface CollabProps {
   onRoomImport?: (room: RoomImportAPI) => void;
-  roomCSS?: typeof CSS;
+  roomDocument?: Document;
   username?: string;
   token?: string;
   HTTP_STORAGE_BACKEND_URL?: string;
@@ -195,6 +191,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       activeRoomLink: null,
     };
     this.portal = new Portal(this);
+    // The upload queue includes deleted elements on subsequent edits.
+    const rejected = new WeakMap<BinaryFileData, number>();
     this.fileManager = new FileManager({
       onFileStatusChange: FileStatusStore.updateStatuses.bind(FileStatusStore),
       getFiles: async (fileIds) => {
@@ -218,11 +216,38 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
         const storage = this.storage;
         const options = this.storageOptions;
-        const upload = encodeFilesForUpload({
-          files: addedFiles,
-          encryptionKey: roomKey,
-          maxBytes: FILE_UPLOAD_MAX_BYTES,
-        }).then((files) =>
+        const socket = this.portal.socket;
+        const invalid: FileId[] = [];
+        const pending = new Map(addedFiles);
+        for (const [id, file] of pending) {
+          if (rejected.get(file) === this.fileManager.getFileVersion(file)) {
+            pending.delete(id);
+          }
+        }
+        const upload = encodeRoomFiles(
+          pending,
+          roomKey,
+          this.props.roomDocument,
+          (id, error) => {
+            const file = pending.get(id)!;
+            rejected.set(file, this.fileManager.getFileVersion(file));
+            invalid.push(id);
+            if (
+              invalid.length === 1 &&
+              this.mounted &&
+              socket === this.portal.socket
+            ) {
+              this.excalidrawAPI.updateScene({
+                appState: {
+                  errorMessage:
+                    error instanceof Error
+                      ? error.message
+                      : t("errors.imageInsertError"),
+                },
+              });
+            }
+          },
+        ).then(({ encoded: files }) =>
           storage.saveFilesToStorageBackend({
             ...options,
             prefix: `${FIREBASE_STORAGE_PREFIXES.collabFiles}/${roomId}`,
@@ -249,7 +274,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
             },
             new Map(),
           ),
-          erroredFiles: erroredFiles.reduce(
+          erroredFiles: [...invalid, ...erroredFiles].reduce(
             (acc: Map<FileId, BinaryFileData>, id) => {
               const fileData = addedFiles.get(id);
               if (fileData) {
@@ -791,7 +816,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
             storage: this.storage,
             settings: this.storageOptions,
             fileManager: this.fileManager,
-            css: this.props.roomCSS,
+            ownerDocument: this.props.roomDocument,
             ready,
             apply: (remote) => {
               const merged = this._reconcileElements(remote);
@@ -1291,7 +1316,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   private getRoomBackground = (elements: readonly ExcalidrawElement[]) =>
     this.props.HTTP_STORAGE_BACKEND_URL
-      ? roomBackground(elements, this.props.roomCSS)
+      ? roomBackground(elements, this.props.roomDocument?.defaultView?.CSS)
       : undefined;
 
   private handleRemoteSceneUpdate = (

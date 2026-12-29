@@ -18,6 +18,8 @@ import {
 } from "../data/httpStorage";
 import { roomBackground, withRoomBackground } from "../data/roomBackground";
 
+import { mockRoomImage, renderedImage } from "./mockRoomImage";
+
 import type { RoomImportAPI } from "../boardTypes";
 
 const server = vi.hoisted(() => {
@@ -126,9 +128,11 @@ beforeEach(() => {
       : new Response(null, { status: 404 });
   });
   vi.stubGlobal("fetch", fetchMock);
+  mockRoomImage();
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -171,12 +175,82 @@ it("replaces a drawing only after uploading and persists the same copy for a lat
     decryptionKey: room.roomKey,
   });
   expect(loadedFiles[0]).toMatchObject({
-    ...drawing().files.source,
+    dataURL: renderedImage,
+    mimeType: "image/png",
     id: image.fileId,
   });
   expect(upload).toHaveBeenCalledTimes(1);
   unmount();
   expect(surface.read()).toBe("unavailable");
+});
+
+it("uploads only rendered pixels for a masked SVG and keeps the original private", async () => {
+  const { surface } = await open();
+  const scene = drawing();
+  const source = `data:image/svg+xml;base64,${btoa(
+    '<svg><image href="private"/></svg>',
+  )}`;
+  scene.files.source = { mimeType: "image/svg+xml", dataURL: source };
+  await act(async () => {
+    await surface.insert(scene, new AbortController().signal);
+  });
+  const [file] = Object.values(window.h.app.files);
+  expect(scene.files.source.dataURL).toBe(source);
+  expect(file).toMatchObject({ mimeType: "image/png", dataURL: renderedImage });
+  const { loadedFiles } = await loadFilesFromHttpStorage({
+    ...room,
+    filesIds: [file.id],
+    decryptionKey: room.roomKey,
+  });
+  expect(loadedFiles[0]).toMatchObject({
+    mimeType: "image/png",
+    dataURL: renderedImage,
+  });
+});
+
+it("never falls back to the original bytes if rasterization fails", async () => {
+  const { surface } = await open();
+  vi.mocked(HTMLCanvasElement.prototype.toDataURL).mockReturnValueOnce(
+    "data:,",
+  );
+  await expect(
+    surface.insert(drawing(), new AbortController().signal),
+  ).rejects.toThrow();
+  expect(upload).not.toHaveBeenCalled();
+  expect(surface.read()).toBe(false);
+});
+
+it("keeps syncing other attachments after an invalid image is removed", async () => {
+  await open();
+  const files = Object.fromEntries(
+    ["bad", "ok", "later"].map((id) => [
+      id,
+      { ...drawing().files.source, id, created: 1 } as BinaryFileData,
+    ]),
+  );
+  const image = (fileId: string) =>
+    API.createElement({ type: "image", fileId });
+  const bad = image("bad");
+  const manager = window.collab.fileManager;
+  const raster = vi
+    .mocked(HTMLCanvasElement.prototype.toDataURL)
+    .mockReturnValueOnce("data:,");
+  await act(async () => {
+    const result = await manager.saveFiles({
+      elements: [bad, image("ok")],
+      files,
+    });
+    expect([...result.savedFiles.keys()]).toEqual(["ok"]);
+    expect([...result.erroredFiles.keys()]).toEqual(["bad"]);
+  });
+  expect(window.h.state.errorMessage).toBeTruthy();
+  const result = await manager.saveFiles({
+    elements: [{ ...bad, isDeleted: true }, image("later")],
+    files,
+  });
+  expect([...result.savedFiles.keys()]).toEqual(["later"]);
+  expect(raster).toHaveBeenCalledTimes(3);
+  expect(upload).toHaveBeenCalledTimes(2);
 });
 
 it("revokes the old handle on disconnect, even if the socket id is reused", async () => {

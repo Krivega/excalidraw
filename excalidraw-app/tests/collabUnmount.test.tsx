@@ -8,8 +8,13 @@ import type { FileId } from "@excalidraw/element/types";
 
 import ExcalidrawApp from "../App";
 import { LocalData } from "../data/LocalData";
-import { loadFromHttpStorage } from "../data/httpStorage";
+import {
+  loadFilesFromHttpStorage,
+  loadFromHttpStorage,
+} from "../data/httpStorage";
 import { INITIAL_SCENE_UPDATE_TIMEOUT } from "../app_constants";
+
+import { mockRoomImage, renderedImage } from "./mockRoomImage";
 
 const mocks = vi.hoisted(() => {
   const handlers = new Map<string, Set<(...args: any[]) => void>>();
@@ -141,6 +146,7 @@ describe("collaboration when unmounted", () => {
       .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockImplementation(async () => new Response(null, { status: 200 }));
+    const restoreImage = mockRoomImage();
     vi.stubGlobal("fetch", fetchMock);
     const onError = vi.fn();
     const href = window.location.href;
@@ -225,6 +231,18 @@ describe("collaboration when unmounted", () => {
         expect(headers.get("Authorization")).toBe("Bearer test-token");
         expect(headers.get("Content-Type")).toBe("application/json");
       }
+      const filePut = fetchMock.mock.calls.find(
+        ([url, opts]) =>
+          url === "/storage/files/image" && opts?.method === "PUT",
+      );
+      fetchMock.mockResolvedValueOnce(new Response(filePut![1]!.body));
+      const { loadedFiles } = await loadFilesFromHttpStorage({
+        HTTP_STORAGE_BACKEND_URL: "/storage",
+        token: "test-token",
+        filesIds: ["image" as FileId],
+        decryptionKey: ROOM.roomKey,
+      });
+      expect(loadedFiles[0].dataURL).toBe(renderedImage);
       const put = fetchMock.mock.calls.find(
         ([url, opts]) =>
           url === "/storage/rooms/room" && opts?.method === "PUT",
@@ -244,6 +262,7 @@ describe("collaboration when unmounted", () => {
       expect(mocks.saveToFirebase).not.toHaveBeenCalled();
       expect(onError).not.toHaveBeenCalled();
     } finally {
+      restoreImage();
       vi.unstubAllGlobals();
     }
   });

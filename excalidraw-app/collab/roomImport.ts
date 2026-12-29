@@ -20,14 +20,12 @@ import type {
   ExcalidrawImperativeAPI,
 } from "@excalidraw/excalidraw/types";
 
-import {
-  FILE_UPLOAD_MAX_BYTES,
-  FIREBASE_STORAGE_PREFIXES,
-  WS_SUBTYPES,
-} from "../app_constants";
-import { encodeFilesForUpload } from "../data/FileManager";
+import { FIREBASE_STORAGE_PREFIXES, WS_SUBTYPES } from "../app_constants";
+
 import { isRoomColor } from "../data/roomBackground";
 import { getSyncableElements } from "../data/syncable";
+
+import { encodeRoomFiles } from "./roomFiles";
 
 import type Portal from "./Portal";
 import type { BoardScene, RoomImportAPI } from "../boardTypes";
@@ -150,7 +148,7 @@ type Options = {
   storage: StorageBackend;
   settings: { HTTP_STORAGE_BACKEND_URL: string; token?: string };
   fileManager: FileManager;
-  css?: typeof CSS;
+  ownerDocument?: Document;
   apply: (
     elements: readonly RemoteExcalidrawElement[],
   ) => readonly OrderedExcalidrawElement[];
@@ -163,7 +161,7 @@ export const createRoomImport = ({
   storage,
   settings,
   fileManager,
-  css,
+  ownerDocument,
   apply,
   ready,
 }: Options) => {
@@ -271,7 +269,10 @@ export const createRoomImport = ({
       };
 
       guard();
-      const { copies, files } = copyDrawing(scene, css);
+      const { copies, files: source } = copyDrawing(
+        scene,
+        ownerDocument?.defaultView?.CSS,
+      );
       const elements = syncMovedIndices(
         [
           ...previous.map((e) =>
@@ -282,12 +283,12 @@ export const createRoomImport = ({
         arrayToMap(copies),
       );
 
+      const { files, encoded } = await encodeRoomFiles(
+        source,
+        roomKey,
+        ownerDocument,
+      );
       if (files.size) {
-        const encoded = await encodeFilesForUpload({
-          files,
-          encryptionKey: roomKey,
-          maxBytes: FILE_UPLOAD_MAX_BYTES,
-        });
         guard();
         const { savedFiles, erroredFiles } =
           await storage.saveFilesToStorageBackend({

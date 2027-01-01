@@ -96,6 +96,26 @@ describe("LocalEditor", () => {
     expect(open("%2509file:///blocked")).toBe(true);
     expect(open("https://example.com")).toBe(false);
   });
+
+  it("normalizes SVG files on open without writing to the host's records", async () => {
+    const scene = imageScene();
+    const file = {
+      ...scene.files.attachment,
+      mimeType: "image/svg+xml",
+      dataURL: `data:image/svg+xml;base64,${btoa(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"></svg>',
+      )}`,
+    };
+    const initialData = { ...scene, files: { attachment: file } };
+    const original = { ...file };
+
+    await render(<LocalEditor initialData={initialData} onChange={vi.fn()} />);
+
+    const stored = window.h.app.files.attachment;
+    expect(atob(stored.dataURL.split(",")[1])).toContain('viewBox="0 0 4 3"');
+    expect(stored.version).toBe(2);
+    expect(file).toEqual(original);
+  });
 });
 
 describe("exportBoardCanvas", () => {

@@ -2,8 +2,15 @@ import { resolvablePromise } from "@excalidraw/common";
 import { syncInvalidIndices } from "@excalidraw/element";
 import { actionLoadScene } from "@excalidraw/excalidraw/actions/actionExport";
 import * as filesystem from "@excalidraw/excalidraw/data/filesystem";
+import { serializeAsJSON } from "@excalidraw/excalidraw/data/json";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
-import { act, render, waitFor } from "@excalidraw/excalidraw/tests/test-utils";
+import {
+  act,
+  fireEvent,
+  GlobalTestState,
+  render,
+  waitFor,
+} from "@excalidraw/excalidraw/tests/test-utils";
 import { vi } from "vitest";
 
 import type { BinaryFileData } from "@excalidraw/excalidraw/types";
@@ -218,6 +225,91 @@ it("never falls back to the original bytes if rasterization fails", async () => 
   ).rejects.toThrow();
   expect(upload).not.toHaveBeenCalled();
   expect(surface.read()).toBe(false);
+});
+
+it.each([false, true])(
+  "drops one PNG with an embedded scene as pixels in the room (Shift: %s)",
+  async (shiftKey) => {
+    await open();
+    const file = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+    const { ownerWindow } = window.h.app;
+    act(() => window.h.setState({ height: 600, width: 800 }));
+    const event = new ownerWindow.MouseEvent("drop", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 200,
+      clientY: 200,
+      shiftKey,
+    });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        types: ["Files"],
+        files: [file],
+        items: [{ kind: "file", type: file.type, getAsFile: () => file }],
+      },
+    });
+    fireEvent(GlobalTestState.interactiveCanvas, event);
+
+    await waitFor(() => {
+      expect(window.h.elements).toMatchObject([
+        { type: "image", status: "saved", isDeleted: false },
+      ]);
+    });
+    const [image] = window.h.elements;
+    if (image.type !== "image" || !image.fileId) {
+      throw new Error("Missing shared image");
+    }
+    const { loadedFiles } = await loadFilesFromHttpStorage({
+      ...room,
+      filesIds: [image.fileId],
+      decryptionKey: room.roomKey,
+    });
+    expect(loadedFiles).toMatchObject([
+      { dataURL: renderedImage, mimeType: "image/png" },
+    ]);
+    const exported = JSON.parse(
+      serializeAsJSON(
+        window.h.elements,
+        window.h.state,
+        window.h.app.files,
+        "local",
+      ),
+    );
+    expect(exported.files[image.fileId]).toMatchObject({
+      dataURL: renderedImage,
+      mimeType: "image/png",
+    });
+    expect(upload).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("keeps a failed upload out of the scene and reports each explicit insertion", async () => {
+  await open();
+  const svg = new File(
+    ['<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"/>'],
+    "image.svg",
+    { type: "image/svg+xml" },
+  );
+  const insert = async (files: File[]) => {
+    await act(async () => window.h.app.insertImages(files, 30, 30));
+  };
+  const response = resolvablePromise<Response>();
+  upload.mockReturnValueOnce(response);
+  const insertion = insert([svg]);
+  // The rejection is held until we check what could be synchronized.
+  await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+  expect(window.h.app.scene.getNonDeletedElements()).toHaveLength(0);
+  response.resolve(new Response(null, { status: 413 }));
+  await insertion;
+  expect(window.h.elements).toEqual([]);
+  expect(window.h.state.errorMessage).toBeTruthy();
+
+  API.updateScene({ appState: { errorMessage: null } });
+  upload.mockResolvedValueOnce(new Response(null, { status: 413 }));
+  await insert([svg]);
+  expect(window.h.elements).toEqual([]);
+  expect(window.h.state.errorMessage).toBeTruthy();
+  expect(upload).toHaveBeenCalledTimes(2);
 });
 
 it("keeps syncing other attachments after an invalid image is removed", async () => {

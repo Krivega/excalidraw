@@ -132,6 +132,7 @@ export interface CollabAPI {
   startCollaboration: CollabInstance["startCollaboration"];
   stopCollaboration: CollabInstance["stopCollaboration"];
   syncElements: CollabInstance["syncElements"];
+  prepareImageFile: CollabInstance["prepareImageFile"];
   fetchImageFilesFromFirebase: CollabInstance["fetchImageFilesFromFirebase"];
   setUsername: CollabInstance["setUsername"];
   getUsername: CollabInstance["getUsername"];
@@ -181,6 +182,44 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       token: this.props.token,
     };
   }
+
+  private prepareImageFile = async (file: BinaryFileData) => {
+    const { socket, roomId, roomKey } = this.portal;
+    const guard = () => {
+      if (
+        !this.mounted ||
+        !socket?.connected ||
+        socket !== this.portal.socket ||
+        roomId !== this.portal.roomId ||
+        roomKey !== this.portal.roomKey
+      ) {
+        throw new Error(t("errors.imageInsertError"));
+      }
+    };
+    if (!roomId || !roomKey) {
+      throw new Error(t("errors.imageInsertError"));
+    }
+    guard();
+    const storage = this.storage;
+    const options = this.storageOptions;
+    const { files, encoded } = await encodeRoomFiles(
+      new Map([[file.id, file]]),
+      roomKey,
+      this.props.roomDocument,
+    );
+    guard();
+    const { savedFiles } = await storage.saveFilesToStorageBackend({
+      ...options,
+      prefix: `${FIREBASE_STORAGE_PREFIXES.collabFiles}/${roomId}`,
+      files: encoded,
+    });
+    guard();
+    if (!savedFiles.includes(file.id)) {
+      throw new Error(t("errors.imageInsertError"));
+    }
+    this.fileManager.markSaved(files.values());
+    return files.get(file.id)!;
+  };
 
   constructor(props: CollabProps) {
     super(props);
@@ -333,6 +372,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       onPointerUpdate: this.onPointerUpdate,
       startCollaboration: this.startCollaboration,
       syncElements: this.syncElements,
+      prepareImageFile: this.prepareImageFile,
       fetchImageFilesFromFirebase: this.fetchImageFilesFromFirebase,
       stopCollaboration: this.stopCollaboration,
       setUsername: this.setUsername,

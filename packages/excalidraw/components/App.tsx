@@ -299,6 +299,7 @@ import {
   resizeImageFile,
   SVGStringToFile,
 } from "../data/blob";
+import { blobToArrayBuffer } from "../data/arrayBuffer";
 
 import { fileOpen } from "../data/filesystem";
 import {
@@ -3253,8 +3254,14 @@ class App extends React.Component<AppProps, AppState> {
     let didUpdate = false;
 
     let editingTextElement: AppState["editingTextElement"] | null = null;
-    if (actionResult.elements) {
-      this.scene.replaceAllElements(actionResult.elements);
+    const imported =
+      actionResult.elements &&
+      actionResult.files &&
+      actionResult.captureUpdate === CaptureUpdateAction.IMMEDIATELY
+        ? this.resolveImportedFileIds(actionResult.elements, actionResult.files)
+        : actionResult;
+    if (imported.elements) {
+      this.scene.replaceAllElements(imported.elements);
       didUpdate = true;
     }
 
@@ -3264,8 +3271,8 @@ class App extends React.Component<AppProps, AppState> {
       );
     }
 
-    if (actionResult.files) {
-      this.addMissingFiles(actionResult.files, actionResult.replaceFiles);
+    if (imported.files) {
+      this.addMissingFiles(imported.files);
       this.addNewImagesToImageCache();
     }
 
@@ -4801,12 +4808,15 @@ class App extends React.Component<AppProps, AppState> {
     fit?: SetViewportOptions["fit"];
     preserveFrameChildrenOrder?: boolean;
   }) => {
-    const elements = restoreElements(opts.elements, null, {
+    const restored = restoreElements(opts.elements, null, {
       deleteInvisibleElements: true,
     });
-    if (this.rejectSceneImport(elements)) {
+    if (this.rejectSceneImport(restored)) {
       return;
     }
+    const { elements, files } = opts.files
+      ? this.resolveImportedFileIds(restored, opts.files)
+      : { elements: restored, files: null };
     const clientX =
       typeof opts.position === "object"
         ? opts.position.clientX
@@ -4839,8 +4849,8 @@ class App extends React.Component<AppProps, AppState> {
 
     this.fonts.onElementsInserted(duplicatedElements);
 
-    if (opts.files) {
-      this.addMissingFiles(opts.files);
+    if (files) {
+      this.addMissingFiles(files);
     }
 
     const nextElementsToSelect =
@@ -5069,27 +5079,60 @@ class App extends React.Component<AppProps, AppState> {
     },
   );
 
-  private addMissingFiles = (
-    files: BinaryFiles | BinaryFileData[],
-    replace = false,
-  ) => {
-    const nextFiles = replace ? {} : { ...this.files };
-    const addedFiles: BinaryFiles = {};
+  private resolveImportedFileIds(
+    elements: readonly ExcalidrawElement[],
+    files: BinaryFiles,
+  ) {
+    const remapped = new Map<FileId, FileId>();
+    const entries = Object.entries(files).map(([key, file]) => {
+      const id = key as FileId;
+      const existing = Object.hasOwn(this.files, id) ? this.files[id] : null;
+      if (
+        !existing ||
+        (existing.dataURL === file.dataURL &&
+          existing.mimeType === file.mimeType)
+      ) {
+        return [id, file] as const;
+      }
+      // Keep old bytes under their original ID for both the cache and undo.
+      let replacement: FileId;
+      do {
+        replacement = nanoid(40) as FileId;
+      } while (
+        Object.hasOwn(this.files, replacement) ||
+        Object.hasOwn(files, replacement)
+      );
+      remapped.set(id, replacement);
+      return [replacement, { ...file, id: replacement }] as const;
+    });
+
+    return remapped.size
+      ? {
+          files: Object.fromEntries(entries),
+          elements: elements.map((element) => {
+            const fileId = isInitializedImageElement(element)
+              ? remapped.get(element.fileId)
+              : undefined;
+            return fileId ? { ...element, fileId } : element;
+          }),
+        }
+      : { files, elements };
+  }
+
+  private addMissingFiles = (files: BinaryFiles | BinaryFileData[]) => {
+    const added = new Map<string, BinaryFileData>();
 
     // Scene elements reference dictionary keys, even when a file has no id.
-    const _files = Array.isArray(files)
-      ? files
-      : Object.entries(files).map(([id, file]) =>
-          file.id === id ? file : { ...file, id: id as FileId },
-        );
+    const entries = Array.isArray(files)
+      ? files.map((file) => [file.id, file] as const)
+      : Object.entries(files);
 
-    for (const fileData of _files) {
-      if (nextFiles[fileData.id]) {
+    for (const [id, file] of entries) {
+      if (Object.hasOwn(this.files, id) || added.has(id)) {
         continue;
       }
 
-      addedFiles[fileData.id] = fileData;
-      nextFiles[fileData.id] = fileData;
+      const fileData = { ...file, id: id as FileId };
 
       if (fileData.mimeType === MIME_TYPES.svg) {
         try {
@@ -5106,9 +5149,11 @@ class App extends React.Component<AppProps, AppState> {
           console.error(error);
         }
       }
+      added.set(id, fileData);
     }
 
-    this.files = nextFiles;
+    const addedFiles = Object.fromEntries(added);
+    this.files = { ...this.files, ...addedFiles };
 
     return { addedFiles };
   };
@@ -10705,7 +10750,9 @@ class App extends React.Component<AppProps, AppState> {
     if (mimeType === MIME_TYPES.svg) {
       try {
         imageFile = SVGStringToFile(
-          normalizeSVG(await imageFile.text()),
+          normalizeSVG(
+            new TextDecoder().decode(await blobToArrayBuffer(imageFile)),
+          ),
           imageFile.name,
         );
       } catch (error: any) {
@@ -10716,9 +10763,11 @@ class App extends React.Component<AppProps, AppState> {
 
     // generate image id (by default the file digest) before any
     // resizing/compression takes place to keep it more portable
-    const fileId = await ((this.props.generateIdForFile?.(
-      imageFile,
-    ) as Promise<FileId>) || generateIdFromFile(imageFile));
+    const prepareImageFile = this.props.prepareImageFile;
+    const fileId = prepareImageFile
+      ? (nanoid(40) as FileId)
+      : await ((this.props.generateIdForFile?.(imageFile) as Promise<FileId>) ||
+          generateIdFromFile(imageFile));
 
     if (!fileId) {
       console.warn(
@@ -10753,64 +10802,49 @@ class App extends React.Component<AppProps, AppState> {
 
     const dataURL =
       this.files[fileId]?.dataURL || (await getDataURL(imageFile));
+    const file: BinaryFileData = {
+      mimeType,
+      id: fileId,
+      dataURL,
+      created: Date.now(),
+      lastRetrieved: Date.now(),
+    };
+    const readyFile = prepareImageFile ? await prepareImageFile(file) : file;
+    if (this.unmounted || this.props.prepareImageFile !== prepareImageFile) {
+      throw new Error(t("errors.imageInsertError"));
+    }
 
-    return new Promise<NonDeleted<InitializedExcalidrawImageElement>>(
-      async (resolve, reject) => {
-        try {
-          let initializedImageElement = this.getLatestInitializedImageElement(
-            placeholderImageElement,
-            fileId,
-          );
-
-          this.addMissingFiles([
-            {
-              mimeType,
-              id: fileId,
-              dataURL,
-              created: Date.now(),
-              lastRetrieved: Date.now(),
-            },
-          ]);
-
-          if (!this.imageCache.get(fileId)) {
-            this.addNewImagesToImageCache();
-
-            const { erroredFiles } = await this.updateImageCache([
-              initializedImageElement,
-            ]);
-
-            if (erroredFiles.size) {
-              throw new Error("Image cache update resulted with an error.");
-            }
-          }
-
-          const imageHTML = await this.imageCache.get(fileId)?.image;
-
-          if (
-            imageHTML &&
-            this.state.newElement?.id !== initializedImageElement.id
-          ) {
-            initializedImageElement = this.getLatestInitializedImageElement(
-              placeholderImageElement,
-              fileId,
-            );
-
-            const naturalDimensions = this.getImageNaturalDimensions(
-              initializedImageElement,
-              imageHTML,
-            );
-
-            // no need to create a new instance anymore, just assign the natural dimensions
-            Object.assign(initializedImageElement, naturalDimensions);
-          }
-
-          resolve(initializedImageElement);
-        } catch (error: any) {
-          console.error(error);
-          reject(new Error(t("errors.imageInsertError")));
+    try {
+      const { id } = readyFile;
+      const readyElement = () =>
+        this.getLatestInitializedImageElement(
+          placeholderImageElement,
+          id,
+          !!prepareImageFile,
+        );
+      let initialized = readyElement();
+      this.addMissingFiles([readyFile]);
+      if (!this.imageCache.has(id)) {
+        this.addNewImagesToImageCache();
+        const { erroredFiles } = await this.updateImageCache([initialized]);
+        if (erroredFiles.size) {
+          throw new Error("Image cache update resulted with an error.");
         }
-      },
-    );
+      }
+
+      const image = await this.imageCache.get(id)?.image;
+      if (image && this.state.newElement?.id !== initialized.id) {
+        initialized = readyElement();
+        Object.assign(
+          initialized,
+          this.getImageNaturalDimensions(initialized, image),
+        );
+      }
+      return initialized;
+    } catch (error) {
+      console.error(error);
+      throw new Error(t("errors.imageInsertError"));
+    }
   };
 
   /**
@@ -10821,6 +10855,7 @@ class App extends React.Component<AppProps, AppState> {
   private getLatestInitializedImageElement = (
     imagePlaceholder: ExcalidrawImageElement,
     fileId: FileId,
+    saved: boolean,
   ) => {
     const latestImageElement =
       this.scene.getElement(imagePlaceholder.id) ?? imagePlaceholder;
@@ -10829,6 +10864,7 @@ class App extends React.Component<AppProps, AppState> {
       latestImageElement as NonDeleted<InitializedExcalidrawImageElement>,
       {
         fileId,
+        ...(saved && { status: "saved" as const }),
       },
     );
   };
@@ -11001,6 +11037,7 @@ class App extends React.Component<AppProps, AppState> {
     sceneX: number,
     sceneY: number,
   ) => {
+    const prepareImageFile = this.props.prepareImageFile;
     const gridPadding = 50 / this.state.zoom.value;
     // Create, position, and insert placeholders
     const placeholders = positionElementsOnGrid(
@@ -11009,7 +11046,9 @@ class App extends React.Component<AppProps, AppState> {
       sceneY,
       gridPadding,
     );
-    this.insertNewElements(placeholders);
+    if (!prepareImageFile) {
+      this.insertNewElements(placeholders);
+    }
 
     // Create, position, insert and select initialized (replacing placeholders)
     const initialized = await Promise.all(
@@ -11029,7 +11068,9 @@ class App extends React.Component<AppProps, AppState> {
         }
       }),
     );
-    const initializedMap = arrayToMap(initialized);
+    if (this.unmounted || this.props.prepareImageFile !== prepareImageFile) {
+      return;
+    }
 
     const positioned = positionElementsOnGrid(
       initialized.filter((el) => !el.isDeleted),
@@ -11037,11 +11078,19 @@ class App extends React.Component<AppProps, AppState> {
       sceneY,
       gridPadding,
     );
-    const positionedMap = arrayToMap(positioned);
+    if (prepareImageFile) {
+      this.insertNewElements(positioned);
+    }
 
-    const nextElements = this.scene
-      .getElementsIncludingDeleted()
-      .map((el) => positionedMap.get(el.id) ?? initializedMap.get(el.id) ?? el);
+    let nextElements: readonly ExcalidrawElement[] =
+      this.scene.getElementsIncludingDeleted();
+    if (!prepareImageFile) {
+      const initializedMap = arrayToMap(initialized);
+      const positionedMap = arrayToMap(positioned);
+      nextElements = nextElements.map(
+        (el) => positionedMap.get(el.id) ?? initializedMap.get(el.id) ?? el,
+      );
+    }
 
     this.updateScene({
       appState: {
@@ -11075,7 +11124,7 @@ class App extends React.Component<AppProps, AppState> {
     // must be retrieved first, in the same frame
     const fileItems = dataTransferList.getFiles();
 
-    if (fileItems.length === 1) {
+    if (fileItems.length === 1 && !this.props.prepareImageFile) {
       const { file, fileHandle } = fileItems[0];
 
       if (
@@ -11116,7 +11165,6 @@ class App extends React.Component<AppProps, AppState> {
               ...(scene.appState || this.state),
               isLoading: false,
             },
-            replaceFiles: true,
             captureUpdate: CaptureUpdateAction.IMMEDIATELY,
           });
           this.showSceneReplacedToast();
@@ -11131,6 +11179,10 @@ class App extends React.Component<AppProps, AppState> {
 
     if (imageFiles.length > 0 && this.isToolSupported("image")) {
       return this.insertImages(imageFiles, sceneX, sceneY);
+    }
+    if (imageFiles.length > 0 && this.props.prepareImageFile) {
+      this.setState({ errorMessage: t("errors.imageToolNotSupported") });
+      return;
     }
     const excalidrawLibrary_ids = dataTransferList.getData(
       MIME_TYPES.excalidrawlibIds,
@@ -11284,7 +11336,6 @@ class App extends React.Component<AppProps, AppState> {
             ...(ret.data.appState || this.state),
             isLoading: false,
           },
-          replaceFiles: true,
           // a dropped scene's custom fonts are resolved by no one else
           loadFonts: true,
           captureUpdate: CaptureUpdateAction.IMMEDIATELY,

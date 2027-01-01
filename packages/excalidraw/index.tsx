@@ -251,6 +251,7 @@ const ExcalidrawBase = (props: ExcalidrawProps) => {
           UIOptions={UIOptions}
           onPaste={onPaste}
           getSceneImportError={props.getSceneImportError}
+          prepareImageFile={props.prepareImageFile}
           detectScroll={detectScroll}
           handleKeyboardGlobally={handleKeyboardGlobally}
           onLibraryChange={onLibraryChange}

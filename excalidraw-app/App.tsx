@@ -894,6 +894,22 @@ const ExcalidrawWrapper = ({
   };
 
   const warnedAboutStickyNotes = useRef(false);
+  const isRoom = !!(
+    isCollaborating ||
+    embedded?.roomId ||
+    embedded?.isCollaborating
+  );
+  const prepareImageFile = useCallback<
+    NonNullable<ExcalidrawProps["prepareImageFile"]>
+  >(
+    (file) => {
+      if (!collabAPI?.isCollaborating()) {
+        return Promise.reject(new Error(t("errors.imageInsertError")));
+      }
+      return collabAPI.prepareImageFile(file);
+    },
+    [collabAPI],
+  );
   const getRoomImportError = useCallback<
     NonNullable<ExcalidrawProps["getSceneImportError"]>
   >(
@@ -1161,11 +1177,8 @@ const ExcalidrawWrapper = ({
         viewportStatusFrame={viewportStatusFrame}
         userToFollow={userToFollow}
         onChange={onChange}
-        getSceneImportError={
-          isCollaborating || embedded?.roomId || embedded?.isCollaborating
-            ? getRoomImportError
-            : undefined
-        }
+        getSceneImportError={isRoom ? getRoomImportError : undefined}
+        prepareImageFile={isRoom ? prepareImageFile : undefined}
         onUnload={embedded ? onUnload : undefined}
         onExport={onExport}
         initialData={initialStatePromiseRef.current.promise}

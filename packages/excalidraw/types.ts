@@ -988,6 +988,8 @@ export interface ExcalidrawProps {
   getSceneImportError?: (
     elements: readonly ExcalidrawElement[],
   ) => string | null;
+  /** Prepare and store a shared attachment before inserting its image. */
+  prepareImageFile?: (file: BinaryFileData) => Promise<BinaryFileData>;
   onPaste?: (
     data: ClipboardData,
     event: ClipboardEvent | null,

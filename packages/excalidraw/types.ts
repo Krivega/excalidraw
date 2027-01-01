@@ -1346,6 +1346,8 @@ export type AppClassProperties = {
   viewport: App["viewport"];
   wheel: App["wheel"];
   addFiles: App["addFiles"];
+  prepareSceneFiles: App["prepareSceneFiles"];
+  insertImageAtCenter: App["insertImageAtCenter"];
   addElementsFromPasteOrLibrary: App["addElementsFromPasteOrLibrary"];
   togglePenMode: App["togglePenMode"];
   toggleLock: App["toggleLock"];

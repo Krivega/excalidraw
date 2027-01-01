@@ -11,7 +11,12 @@ import type { MaybePromise } from "@excalidraw/common/utility-types";
 
 import { cleanAppStateForExport, clearAppStateForDatabase } from "../appState";
 
-import { isImageFileHandle, loadFromBlob } from "./blob";
+import {
+  isImageFileHandle,
+  isSupportedImageFile,
+  loadFromBlob,
+  normalizeFile,
+} from "./blob";
 import { fileOpen, fileSave } from "./filesystem";
 
 import type { AppState, BinaryFiles, LibraryItems } from "../types";
@@ -97,6 +102,7 @@ export const saveAsJSON = async ({
 export const loadFromJSON = async (
   localAppState: AppState,
   localElements: readonly ExcalidrawElement[] | null,
+  insertImage?: (file: File) => Promise<void>,
 ) => {
   const file = await fileOpen({
     description: "Excalidraw files",
@@ -104,6 +110,13 @@ export const loadFromJSON = async (
     // gets resolved. Else, iOS users cannot open `.excalidraw` files.
     // extensions: ["json", "excalidraw", "png", "svg"],
   });
+  if (insertImage) {
+    const normalized = await normalizeFile(file);
+    if (isSupportedImageFile(normalized)) {
+      await insertImage(normalized);
+      return null;
+    }
+  }
   return loadFromBlob(file, localAppState, localElements, file.handle);
 };
 

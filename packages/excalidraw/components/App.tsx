@@ -4800,7 +4800,60 @@ class App extends React.Component<AppProps, AppState> {
     return true;
   }
 
-  addElementsFromPasteOrLibrary = (opts: {
+  // Imported IDs belong to another document. Only publish referenced files,
+  // once per ID, and keep the exact uploaded bytes for local rendering/export.
+  public async prepareSceneFiles<T extends ExcalidrawElement>(
+    elements: readonly T[],
+    files: BinaryFiles | null,
+    replacement?: { nonce: number | undefined },
+  ) {
+    const prepare = this.props.prepareImageFile;
+    if (!prepare) {
+      return { elements, files: files ?? {} };
+    }
+    const ensureCurrent = () => {
+      if (
+        this.unmounted ||
+        this.props.prepareImageFile !== prepare ||
+        this.state.viewModeEnabled ||
+        (replacement && this.scene.getSceneNonce() !== replacement.nonce)
+      ) {
+        throw new Error(t("errors.imageInsertError"));
+      }
+    };
+    ensureCurrent();
+    const ids = new Map<FileId, FileId>();
+    const prepared: BinaryFiles = {};
+    for (const element of elements) {
+      if (!isImageElement(element)) {
+        continue;
+      }
+      const id = element.fileId;
+      if (!id || !files || !Object.hasOwn(files, id) || !files[id]) {
+        throw new Error(t("errors.imageInsertError"));
+      }
+      if (!ids.has(id)) {
+        const file = await prepare({ ...files[id], id: nanoid(40) as FileId });
+        ensureCurrent();
+        prepared[file.id] = file;
+        ids.set(id, file.id);
+      }
+    }
+    return {
+      elements: elements.map((element) =>
+        isInitializedImageElement(element)
+          ? {
+              ...element,
+              fileId: ids.get(element.fileId)!,
+              status: "saved" as const,
+            }
+          : element,
+      ),
+      files: prepared,
+    };
+  }
+
+  addElementsFromPasteOrLibrary = async (opts: {
     elements: readonly ExcalidrawElement[];
     files: BinaryFiles | null;
     position: { clientX: number; clientY: number } | "cursor" | "center";
@@ -4814,9 +4867,18 @@ class App extends React.Component<AppProps, AppState> {
     if (this.rejectSceneImport(restored)) {
       return;
     }
-    const { elements, files } = opts.files
-      ? this.resolveImportedFileIds(restored, opts.files)
-      : { elements: restored, files: null };
+    let elements: readonly ExcalidrawElement[] = restored;
+    let files = opts.files;
+    if (this.props.prepareImageFile && restored.some(isImageElement)) {
+      try {
+        ({ elements, files } = await this.prepareSceneFiles(restored, files));
+      } catch (error: any) {
+        this.setState({ errorMessage: error.message });
+        return;
+      }
+    } else if (files) {
+      ({ elements, files } = this.resolveImportedFileIds(restored, files));
+    }
     const clientX =
       typeof opts.position === "object"
         ? opts.position.clientX
@@ -10809,8 +10871,20 @@ class App extends React.Component<AppProps, AppState> {
       created: Date.now(),
       lastRetrieved: Date.now(),
     };
+    if (
+      prepareImageFile &&
+      (this.unmounted ||
+        this.state.viewModeEnabled ||
+        this.props.prepareImageFile !== prepareImageFile)
+    ) {
+      throw new Error(t("errors.imageInsertError"));
+    }
     const readyFile = prepareImageFile ? await prepareImageFile(file) : file;
-    if (this.unmounted || this.props.prepareImageFile !== prepareImageFile) {
+    if (
+      this.unmounted ||
+      this.props.prepareImageFile !== prepareImageFile ||
+      (prepareImageFile && this.state.viewModeEnabled)
+    ) {
       throw new Error(t("errors.imageInsertError"));
     }
 
@@ -10867,6 +10941,23 @@ class App extends React.Component<AppProps, AppState> {
         ...(saved && { status: "saved" as const }),
       },
     );
+  };
+
+  public insertImageAtCenter = async (file: File) => {
+    if (
+      this.unmounted ||
+      this.state.viewModeEnabled ||
+      !this.props.UIOptions.canvasActions.loadScene ||
+      !this.isToolSupported("image")
+    ) {
+      return;
+    }
+    const { width, height, offsetLeft, offsetTop } = this.state;
+    const { x, y } = viewportCoordsToSceneCoords(
+      { clientX: width / 2 + offsetLeft, clientY: height / 2 + offsetTop },
+      this.state,
+    );
+    await this.insertImages([file], x, y);
   };
 
   private onImageToolbarButtonClick = async () => {
@@ -11068,7 +11159,11 @@ class App extends React.Component<AppProps, AppState> {
         }
       }),
     );
-    if (this.unmounted || this.props.prepareImageFile !== prepareImageFile) {
+    if (
+      this.unmounted ||
+      this.props.prepareImageFile !== prepareImageFile ||
+      (prepareImageFile && this.state.viewModeEnabled)
+    ) {
       return;
     }
 
@@ -11268,6 +11363,7 @@ class App extends React.Component<AppProps, AppState> {
     fileHandle: FileSystemFileHandle | null,
     insertPosition?: { clientX: number; clientY: number },
   ) => {
+    const nonce = this.scene.getSceneNonce();
     file = await normalizeFile(file);
     try {
       const elements = this.scene.getElementsIncludingDeleted();
@@ -11306,7 +11402,7 @@ class App extends React.Component<AppProps, AppState> {
 
       if (ret.type === MIME_TYPES.excalidraw) {
         if (insertPosition) {
-          this.addElementsFromPasteOrLibrary({
+          await this.addElementsFromPasteOrLibrary({
             elements: ret.data.elements,
             files: ret.data.files,
             position: insertPosition,
@@ -11318,8 +11414,13 @@ class App extends React.Component<AppProps, AppState> {
         if (this.rejectSceneImport(ret.data.elements)) {
           return;
         }
+        const imported = await this.prepareSceneFiles(
+          ret.data.elements,
+          ret.data.files,
+          { nonce },
+        );
         // restore the fractional indices by mutating elements
-        syncInvalidIndices(elements.concat(ret.data.elements));
+        syncInvalidIndices(elements.concat(imported.elements));
 
         // don't capture and only update the store snapshot for old elements,
         // otherwise we would end up with duplicated fractional indices on undo
@@ -11331,7 +11432,7 @@ class App extends React.Component<AppProps, AppState> {
 
         this.setState({ isLoading: true });
         this.syncActionResult({
-          ...ret.data,
+          ...imported,
           appState: {
             ...(ret.data.appState || this.state),
             isLoading: false,

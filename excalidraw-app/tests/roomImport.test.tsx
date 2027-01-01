@@ -577,6 +577,150 @@ describe("direct imports into a shared drawing", () => {
     },
   );
 
+  it("opens an embedded PNG as pixels from the room menu", async () => {
+    await open();
+    act(() => window.h.setState({ height: 600, width: 800 }));
+    const file = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+    vi.spyOn(filesystem, "fileOpen").mockResolvedValueOnce(file);
+    act(() => API.executeAction(actionLoadScene));
+    await waitFor(() => expect(window.h.elements).toHaveLength(1));
+    expect(window.h.elements).toMatchObject([
+      { type: "image", status: "saved" },
+    ]);
+    expect(Object.values(window.h.app.files)).toMatchObject([
+      { dataURL: renderedImage },
+    ]);
+  });
+
+  it.each(["paste", "drop", "shift", "menu"])(
+    "prepares scene files before %s and keeps the shared bytes locally",
+    async (mode) => {
+      await open();
+      const scene = confidential();
+      const image = { ...scene.elements[0], crop: null };
+      const elements = [image, { ...image, id: "second", x: 100 }];
+      const file = new File(
+        [JSON.stringify({ ...scene, elements })],
+        "board.excalidraw",
+        { type: "application/json" },
+      );
+      let pending: number | undefined;
+      upload.mockImplementationOnce(async () => {
+        pending = window.h.app.scene.getNonDeletedElements().length;
+        return new Response();
+      });
+      await act(async () => {
+        if (mode === "paste") {
+          await window.h.app.addElementsFromPasteOrLibrary({
+            elements,
+            files: scene.files,
+            position: "center",
+          });
+        } else if (mode === "menu") {
+          vi.spyOn(filesystem, "fileOpen").mockResolvedValueOnce(file);
+          API.executeAction(actionLoadScene);
+        } else {
+          await window.h.app.loadFileToCanvas(
+            file,
+            null,
+            mode === "shift" ? { clientX: 20, clientY: 20 } : undefined,
+          );
+        }
+      });
+      await waitFor(() => expect(window.h.elements).toHaveLength(2));
+      expect(pending).toBe(0);
+
+      const [id] = Object.keys(window.h.app.files);
+      expect(id).not.toBe("source");
+      expect(window.h.elements).toMatchObject(
+        elements.map(() => ({ fileId: id, status: "saved" })),
+      );
+      expect(Object.values(window.h.app.files)).toMatchObject([
+        { id, dataURL: renderedImage },
+      ]);
+      expect(upload).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not upload a PNG selected after switching to view mode", async () => {
+    await open();
+    const file = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+    const selection = resolvablePromise<typeof file>();
+    const picker = vi
+      .spyOn(filesystem, "fileOpen")
+      .mockReturnValueOnce(selection);
+    const action = actionLoadScene.perform(
+      [],
+      window.h.state,
+      null,
+      window.h.app,
+    );
+    await waitFor(() => expect(picker).toHaveBeenCalled());
+    act(() => window.h.setState({ viewModeEnabled: true }));
+    await act(async () => {
+      selection.resolve(file);
+      await action;
+    });
+    expect(upload).not.toHaveBeenCalled();
+    expect(window.h.elements).toEqual([]);
+  });
+
+  it.each(["menu", "drop"])(
+    "preserves newer edits during a pending %s replacement",
+    async (mode) => {
+      await open();
+      const scene = confidential();
+      const file = new File(
+        [
+          JSON.stringify({
+            ...scene,
+            elements: [{ ...scene.elements[0], crop: null }],
+          }),
+        ],
+        "board.excalidraw",
+        { type: "application/json" },
+      );
+      const newer = API.createElement({ type: "rectangle", id: "newer" });
+      upload.mockImplementationOnce(async () => {
+        API.updateScene({ elements: syncInvalidIndices([newer]) });
+        return new Response();
+      });
+      await act(async () => {
+        if (mode === "menu") {
+          vi.spyOn(filesystem, "fileOpen").mockResolvedValueOnce(file);
+          API.executeAction(actionLoadScene);
+        } else {
+          await window.h.app.loadFileToCanvas(file, null);
+        }
+      });
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(window.h.state.errorMessage).toBeTruthy());
+      expect(window.h.elements).toEqual([newer]);
+      expect(window.h.app.files).toEqual({});
+    },
+  );
+
+  it("does not publish failed clipboard images and allows retry", async () => {
+    await open();
+    const { elements, files } = confidential();
+    const paste = () =>
+      act(async () => {
+        await window.h.app.addElementsFromPasteOrLibrary({
+          elements: [{ ...elements[0], crop: null }],
+          files,
+          position: "center",
+        });
+      });
+    upload.mockResolvedValueOnce(new Response(null, { status: 413 }));
+    await paste();
+    expect(window.h.elements).toEqual([]);
+    expect(window.h.app.files).toEqual({});
+    expect(window.h.state.errorMessage).toBeTruthy();
+    await paste();
+    expect(window.h.elements).toHaveLength(1);
+    expect(upload).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the room unchanged when opening a cropped scene from the menu", async () => {
     await open();
     const file = new File(
@@ -612,7 +756,7 @@ describe("direct imports into a shared drawing", () => {
     await open();
     const { elements, files } = confidential();
     const image = { ...elements[0], crop: null, ...overrides };
-    act(() =>
+    await act(async () =>
       window.h.app.addElementsFromPasteOrLibrary({
         elements: [image],
         files,
@@ -626,7 +770,7 @@ describe("direct imports into a shared drawing", () => {
 
   it("allows safe shapes from the clipboard", async () => {
     await open();
-    act(() =>
+    await act(async () =>
       window.h.app.addElementsFromPasteOrLibrary({
         elements: [API.createElement({ type: "rectangle" })],
         files: null,
@@ -639,7 +783,7 @@ describe("direct imports into a shared drawing", () => {
   it("rejects a cropped clipboard image before adding files or changing history", async () => {
     await open();
     const { elements, files } = confidential();
-    act(() =>
+    await act(async () =>
       window.h.app.addElementsFromPasteOrLibrary({
         elements,
         files,

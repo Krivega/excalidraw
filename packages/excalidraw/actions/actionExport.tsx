@@ -459,13 +459,22 @@ export const actionLoadScene = register({
     }
     const elements = app.scene.getElementsIncludingDeleted();
     const appState = app.state;
+    const nonce = app.scene.getSceneNonce();
 
     try {
+      const loaded = await loadFromJSON(
+        appState,
+        elements,
+        app.props.prepareImageFile ? app.insertImageAtCenter : undefined,
+      );
+      if (!loaded || !canLoadScene(app.state, app)) {
+        return false;
+      }
       const {
         elements: loadedElements,
         appState: loadedAppState,
         files,
-      } = await loadFromJSON(appState, elements);
+      } = loaded;
       const errorMessage = app.props.getSceneImportError?.(loadedElements);
       if (errorMessage) {
         return {
@@ -474,9 +483,8 @@ export const actionLoadScene = register({
         };
       }
       return {
-        elements: loadedElements,
+        ...(await app.prepareSceneFiles(loadedElements, files, { nonce })),
         appState: loadedAppState,
-        files,
         loadFonts: true,
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       };
@@ -486,10 +494,8 @@ export const actionLoadScene = register({
         return false;
       }
       return {
-        elements,
-        appState: { ...appState, errorMessage: error.message },
-        files: app.files,
-        captureUpdate: CaptureUpdateAction.EVENTUALLY,
+        appState: { errorMessage: error.message },
+        captureUpdate: CaptureUpdateAction.NEVER,
       };
     }
   },

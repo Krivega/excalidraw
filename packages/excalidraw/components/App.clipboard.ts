@@ -195,7 +195,7 @@ export class AppClipboard {
           : data.elements
       ) as readonly ExcalidrawElement[];
       // TODO: remove formatting from elements if isPlainPaste
-      this.app.addElementsFromPasteOrLibrary({
+      await this.app.addElementsFromPasteOrLibrary({
         elements,
         files: data.files || null,
         position:
